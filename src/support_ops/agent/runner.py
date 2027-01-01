@@ -120,8 +120,18 @@ class StreamableHTTPMCPExecutor:
 
     async def list_tools(self) -> list[dict[str, Any]]:
         headers = {"Authorization": f"Bearer {self.runtime_token}"}
+        last_http_status: list[int] = []
+
+        async def _record_status(response: httpx.Response) -> None:
+            if response.is_error:
+                last_http_status.append(response.status_code)
+
         try:
-            async with httpx.AsyncClient(headers=headers, timeout=15.0) as hc:
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=15.0,
+                event_hooks={"response": [_record_status]},
+            ) as hc:
                 async with streamable_http_client(self.mcp_url, http_client=hc) as (r, w):
                     async with ClientSession(r, w) as session:
                         await session.initialize()
@@ -139,6 +149,13 @@ class StreamableHTTPMCPExecutor:
                             for t in listed.tools
                         ]
         except BaseException as exc:
+            if last_http_status:
+                code, retryable = _classify_http_status(last_http_status[-1])
+                raise MCPConnectionError(
+                    code,
+                    f"Failed to list MCP tools: HTTP {last_http_status[-1]}",
+                    retryable=retryable,
+                ) from exc
             classified = _unwrap_mcp_error(exc)
             if classified is None:
                 raise
@@ -165,9 +182,19 @@ class StreamableHTTPMCPExecutor:
             "X-Ticket-Id": ticket_id,
             "Idempotency-Key": idempotency_key,
         }
+        last_http_status: list[int] = []
+
+        async def _record_status(response: httpx.Response) -> None:
+            if response.is_error:
+                last_http_status.append(response.status_code)
+
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(headers=headers, timeout=timeout_seconds) as hc:
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout_seconds,
+                event_hooks={"response": [_record_status]},
+            ) as hc:
                 async with streamable_http_client(self.mcp_url, http_client=hc) as (r, w):
                     async with ClientSession(r, w) as session:
                         await session.initialize()
@@ -176,10 +203,22 @@ class StreamableHTTPMCPExecutor:
                             timeout=timeout_seconds,
                         )
         except BaseException as exc:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            if last_http_status:
+                code, retryable = _classify_http_status(last_http_status[-1])
+                return (
+                    True,
+                    {
+                        "error": code,
+                        "status_code": last_http_status[-1],
+                        "retryable": retryable,
+                        "message": f"MCP request failed: HTTP {last_http_status[-1]}",
+                    },
+                    latency_ms,
+                )
             classified = _unwrap_mcp_error(exc)
             if classified is None:
                 raise
-            latency_ms = int((time.monotonic() - start) * 1000)
             code, msg, retryable = classified
             return (
                 True,
@@ -1445,6 +1484,7 @@ async def run_worker_once(
     worker_id: str,
     llm_client: LLMClient,
     mcp_executor: MCPToolExecutor,
+    approval_executor: MCPToolExecutor | None = None,
 ) -> AgentRun | None:
     session_factory = get_sessionmaker()
     with session_factory() as db:
@@ -1457,6 +1497,7 @@ async def run_worker_once(
             worker_id=worker_id,
             llm_client=llm_client,
             mcp_executor=mcp_executor,
+            approval_executor=approval_executor,
         )
     except Exception as exc:
         logger.exception("Unhandled error in worker %s for run %s", worker_id, claimed.id)
@@ -1478,6 +1519,7 @@ async def run_worker_loop(
     worker_id: str,
     llm_client: LLMClient,
     mcp_executor: MCPToolExecutor,
+    approval_executor: MCPToolExecutor | None = None,
     poll_interval_seconds: float = 1.0,
     stop_event: asyncio.Event | None = None,
 ) -> None:
@@ -1487,6 +1529,7 @@ async def run_worker_loop(
                 worker_id=worker_id,
                 llm_client=llm_client,
                 mcp_executor=mcp_executor,
+                approval_executor=approval_executor,
             )
         except Exception:
             logger.exception("Worker loop tick failed for %s; continuing.", worker_id)
