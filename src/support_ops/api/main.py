@@ -2,19 +2,31 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from support_ops.auth import ServiceRole, get_service_role, require_admin
+from support_ops.approvals import compute_args_hash, verify_args_hash
+from support_ops.auth import (
+    ServiceRole,
+    get_service_role,
+    require_admin,
+    require_admin_or_executor,
+)
 from support_ops.config import get_settings, validate_startup_secrets
 from support_ops.db import get_db
 from support_ops.idempotency import IdempotentResult, run_idempotent
 from support_ops.models import (
+    AgentRun,
+    AgentStep,
+    AgentToolCall,
+    ApprovalRequest,
     Customer,
     Order,
+    OutboxEmail,
     Payment,
     Policy,
     Refund,
@@ -22,6 +34,9 @@ from support_ops.models import (
     TicketMessage,
 )
 from support_ops.schemas import (
+    ApprovalDecisionRequest,
+    ApprovalOut,
+    ApprovalStatusOut,
     CancelOrderOut,
     CancelOrderRequest,
     CustomerHistoryOut,
@@ -29,6 +44,8 @@ from support_ops.schemas import (
     InboundMessageCreate,
     OrderItemOut,
     OrderOut,
+    OutboxEmailCreate,
+    OutboxEmailOut,
     PaymentOut,
     PolicyOut,
     RefundCreate,
@@ -40,11 +57,13 @@ from support_ops.schemas import (
     TicketOut,
     fmt_money,
 )
+from support_ops.tracing import init_tracing, record_approval_wait_span, start_span
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     validate_startup_secrets(get_settings())
+    init_tracing(service_name="support-ops-api")
     yield
 
 
@@ -59,7 +78,7 @@ NON_CANCELLABLE_STATUSES = {
 }
 
 
-def _parse_ticket_id(raw: str | None) -> uuid.UUID | None:
+def _parse_uuid_header(raw: str | None, header_name: str) -> uuid.UUID | None:
     if raw is None or not raw.strip():
         return None
     try:
@@ -67,8 +86,12 @@ def _parse_ticket_id(raw: str | None) -> uuid.UUID | None:
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid X-Ticket-Id header: must be a valid UUID.",
+            detail=f"Invalid {header_name} header: must be a valid UUID.",
         ) from exc
+
+
+def _parse_ticket_id(raw: str | None) -> uuid.UUID | None:
+    return _parse_uuid_header(raw, "X-Ticket-Id")
 
 
 def _resolve_ticket(db: Session, ticket_id: uuid.UUID) -> Ticket:
@@ -203,6 +226,140 @@ def _check_ticket_access(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
 
 
+def _serialize_approval(db: Session, approval: ApprovalRequest) -> ApprovalOut:
+    args = approval.exact_args or {}
+    recipient_email: str | None = None
+    if approval.tool_name == "send_external_email":
+        ticket = db.get(Ticket, approval.ticket_id)
+        if ticket is not None:
+            customer = db.get(Customer, ticket.customer_id)
+            if customer is not None:
+                recipient_email = customer.email
+    return ApprovalOut(
+        id=approval.id,
+        run_id=approval.run_id,
+        ticket_id=approval.ticket_id,
+        tool_call_id=approval.tool_call_id,
+        tool_name=approval.tool_name,
+        exact_args=args,
+        args_hash=approval.args_hash,
+        idempotency_key=approval.idempotency_key,
+        status=approval.status,
+        expires_at=approval.expires_at,
+        decided_by=approval.decided_by,
+        decided_at=approval.decided_at,
+        decision_reason=approval.decision_reason,
+        executed_at=approval.executed_at,
+        execution_result=approval.execution_result,
+        created_at=approval.created_at,
+        updated_at=approval.updated_at,
+        order_ref=str(args["order_ref"]) if "order_ref" in args else None,
+        amount=str(args["amount"]) if "amount" in args else None,
+        recipient_email=recipient_email,
+    )
+
+
+def _verify_approval_binding(
+    db: Session,
+    *,
+    approval_id: uuid.UUID,
+    tool_name: str,
+    ticket_id: uuid.UUID,
+    idempotency_key: str,
+    received_args: dict[str, Any],
+    for_update: bool = False,
+) -> ApprovalRequest:
+    stmt = select(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    approval = db.execute(stmt).scalar_one_or_none()
+    if approval is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approval request not found.",
+        )
+    if (
+        approval.tool_name != tool_name
+        or approval.ticket_id != ticket_id
+        or approval.idempotency_key != idempotency_key.strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approval binding mismatch (tool, ticket, or idempotency key).",
+        )
+    computed = compute_args_hash(
+        tool_name=tool_name,
+        ticket_id=str(ticket_id),
+        idempotency_key=idempotency_key,
+        args=received_args,
+    )
+    if not verify_args_hash(approval.args_hash, computed):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Approval argument hash mismatch; changed arguments require a new approval.",
+        )
+    return approval
+
+
+def _claim_approval_for_execution(
+    db: Session,
+    *,
+    approval_id: uuid.UUID,
+    tool_name: str,
+    ticket_id: uuid.UUID,
+    idempotency_key: str,
+    received_args: dict[str, Any],
+) -> ApprovalRequest:
+    approval = _verify_approval_binding(
+        db,
+        approval_id=approval_id,
+        tool_name=tool_name,
+        ticket_id=ticket_id,
+        idempotency_key=idempotency_key,
+        received_args=received_args,
+        for_update=True,
+    )
+    if approval.status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval is not usable (status={approval.status}).",
+        )
+    if approval.expires_at <= datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval has expired.",
+        )
+    return approval
+
+
+def _mark_approval_failed_outside_savepoint(
+    db: Session,
+    approval_id: uuid.UUID,
+    exc: HTTPException,
+) -> None:
+    """Called AFTER the savepoint rolls back business writes.
+
+    Leaves valid approved rows untouched on 403 hash/binding mismatch so a tampered call
+    cannot sabotage a legitimate approval. Marks expired approvals 'expired' and business
+    recheck failures 'execution_failed'.
+    """
+    if exc.status_code == status.HTTP_403_FORBIDDEN and "approval" in str(exc.detail).lower():
+        return
+    approval = db.execute(
+        select(ApprovalRequest).where(ApprovalRequest.id == approval_id).with_for_update()
+    ).scalar_one_or_none()
+    if approval is None or approval.status != "approved":
+        return
+    now = datetime.now(UTC)
+    if approval.expires_at <= now or "expired" in str(exc.detail).lower():
+        approval.status = "expired"
+    else:
+        approval.status = "execution_failed"
+    approval.execution_result = {"detail": exc.detail, "status_code": exc.status_code}
+    approval.updated_at = now
+    db.flush()
+
+
 # ---------------------------------------------------------------------------
 # Health (unauthenticated)
 # ---------------------------------------------------------------------------
@@ -312,7 +469,6 @@ def search_policies(
         )
         return [PolicyOut.model_validate(p) for p in policies]
 
-    # PostgreSQL full-text search with English stemming/stopwords and ranked partial matches.
     fts_sql = text(
         """
         WITH q AS (
@@ -361,7 +517,7 @@ def search_policies(
 
 
 # ---------------------------------------------------------------------------
-# Orders mutations (admin only, idempotent)
+# Approval-required mutations (admin OR approval_executor with X-Approval-Id)
 # ---------------------------------------------------------------------------
 
 
@@ -371,103 +527,155 @@ def issue_refund(
     body: RefundCreate,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    role: ServiceRole = Depends(require_admin),
+    x_approval_id: str | None = Header(default=None, alias="X-Approval-Id"),
+    role: ServiceRole = Depends(require_admin_or_executor),
     db: Session = Depends(get_db),
 ):
+    approval_id = _parse_uuid_header(x_approval_id, "X-Approval-Id")
+    if role == "approval_executor" and approval_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="approval_executor calls require a valid X-Approval-Id header.",
+        )
+
     payload_dict = body.model_dump(mode="json")
+    received_args = {
+        "order_ref": order_ref,
+        "amount": str(body.amount),
+        "reason": body.reason,
+    }
+    if approval_id is not None:
+        _verify_approval_binding(
+            db,
+            approval_id=approval_id,
+            tool_name="issue_refund",
+            ticket_id=body.ticket_id,
+            idempotency_key=idempotency_key or "",
+            received_args=received_args,
+        )
+
+    def _authorize_replay(session: Session) -> None:
+        _check_order_access(session, order_ref, body.ticket_id)
+        if approval_id is not None:
+            _verify_approval_binding(
+                session,
+                approval_id=approval_id,
+                tool_name="issue_refund",
+                ticket_id=body.ticket_id,
+                idempotency_key=idempotency_key or "",
+                received_args=received_args,
+            )
 
     def _op(session: Session) -> IdempotentResult:
-        settings = get_settings()
-        ticket = _resolve_ticket(session, body.ticket_id)
+        with start_span(
+            "api.issue_refund",
+            attributes={"tool_name": "issue_refund", "has_approval": approval_id is not None},
+        ):
+            approval: ApprovalRequest | None = None
+            if approval_id is not None:
+                approval = _claim_approval_for_execution(
+                    session,
+                    approval_id=approval_id,
+                    tool_name="issue_refund",
+                    ticket_id=body.ticket_id,
+                    idempotency_key=idempotency_key or "",
+                    received_args=received_args,
+                )
 
-        order = _find_order_by_ref(session, order_ref)
-        if order is None or order.customer_id != ticket.customer_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Order not found.",
+            settings = get_settings()
+            ticket = _resolve_ticket(session, body.ticket_id)
+
+            order = _find_order_by_ref(session, order_ref)
+            if order is None or order.customer_id != ticket.customer_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Order not found.",
+                )
+
+            if order.status == "cancelled":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Cannot refund a cancelled order.",
+                )
+
+            if order.delivered_at is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "Order has not been delivered yet; refunds require delivery confirmation "
+                        "before the return window applies."
+                    ),
+                )
+
+            deadline = order.delivered_at + timedelta(days=order.return_window_days)
+            if datetime.now(UTC) > deadline:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Return window of {order.return_window_days} days has expired.",
+                )
+
+            payment = session.execute(
+                select(Payment).where(Payment.order_id == order.id).with_for_update()
+            ).scalar_one_or_none()
+            if payment is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Order has no captured payment to refund.",
+                )
+
+            refunded_total = session.execute(
+                select(func.coalesce(func.sum(Refund.amount), Decimal("0.00"))).where(
+                    Refund.order_id == order.id
+                )
+            ).scalar_one()
+
+            new_total = refunded_total + body.amount
+            if new_total > settings.max_refund_cap:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Cumulative refund total ({fmt_money(new_total)}) exceeds "
+                        f"MAX_REFUND_CAP ({fmt_money(settings.max_refund_cap)}) for this order."
+                    ),
+                )
+            if new_total > payment.amount_paid:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Cumulative refund total ({fmt_money(new_total)}) exceeds "
+                        f"payment amount_paid ({fmt_money(payment.amount_paid)})."
+                    ),
+                )
+
+            refund = Refund(
+                order_id=order.id,
+                payment_id=payment.id,
+                ticket_id=ticket.id,
+                amount=body.amount,
+                reason=body.reason,
+                status="succeeded",
             )
+            session.add(refund)
 
-        if order.status == "cancelled":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Cannot refund a cancelled order.",
-            )
+            if new_total == payment.amount_paid:
+                payment.status = "refunded"
+                order.status = "refunded"
+            else:
+                payment.status = "partially_refunded"
+                order.status = "partially_refunded"
 
-        if order.delivered_at is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    "Order has not been delivered yet; refunds require delivery confirmation "
-                    "before the return window applies."
-                ),
-            )
+            session.flush()
+            serialized = _serialize_refund(refund)
 
-        deadline = order.delivered_at + timedelta(days=order.return_window_days)
-        if datetime.now(UTC) > deadline:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Return window of {order.return_window_days} days has expired.",
-            )
+            if approval is not None:
+                now = datetime.now(UTC)
+                approval.status = "executed"
+                approval.executed_at = now
+                approval.execution_result = serialized
+                approval.updated_at = now
+                session.flush()
 
-        # Row-level lock on the payment prevents concurrent refund race conditions.
-        payment = session.execute(
-            select(Payment).where(Payment.order_id == order.id).with_for_update()
-        ).scalar_one_or_none()
-        if payment is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Order has no captured payment to refund.",
-            )
-
-        refunded_total = session.execute(
-            select(func.coalesce(func.sum(Refund.amount), Decimal("0.00"))).where(
-                Refund.order_id == order.id
-            )
-        ).scalar_one()
-
-        new_total = refunded_total + body.amount
-
-        # Cap applies to cumulative total refunded per order.
-        if new_total > settings.max_refund_cap:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    f"Cumulative refund total ({fmt_money(new_total)}) exceeds "
-                    f"MAX_REFUND_CAP ({fmt_money(settings.max_refund_cap)}) for this order."
-                ),
-            )
-
-        if new_total > payment.amount_paid:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Cumulative refund total ({fmt_money(new_total)}) exceeds "
-                    f"payment amount_paid ({fmt_money(payment.amount_paid)})."
-                ),
-            )
-
-        refund = Refund(
-            order_id=order.id,
-            payment_id=payment.id,
-            ticket_id=ticket.id,
-            amount=body.amount,
-            reason=body.reason,
-            status="succeeded",
-        )
-        session.add(refund)
-
-        if new_total == payment.amount_paid:
-            payment.status = "refunded"
-            order.status = "refunded"
-        else:
-            payment.status = "partially_refunded"
-            order.status = "partially_refunded"
-
-        session.flush()
-        return IdempotentResult(
-            status_code=status.HTTP_201_CREATED,
-            body=_serialize_refund(refund),
-        )
+            return IdempotentResult(status_code=status.HTTP_201_CREATED, body=serialized)
 
     return run_idempotent(
         db,
@@ -477,7 +685,12 @@ def issue_refund(
         payload=payload_dict,
         caller_role=role,
         ticket_id=str(body.ticket_id),
-        authorize_replay=lambda s: _check_order_access(s, order_ref, body.ticket_id),
+        authorize_replay=_authorize_replay,
+        on_failure=(
+            (lambda s, exc: _mark_approval_failed_outside_savepoint(s, approval_id, exc))
+            if approval_id is not None
+            else None
+        ),
         fn=_op,
     )
 
@@ -488,12 +701,53 @@ def cancel_order(
     body: CancelOrderRequest,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    role: ServiceRole = Depends(require_admin),
+    x_approval_id: str | None = Header(default=None, alias="X-Approval-Id"),
+    role: ServiceRole = Depends(require_admin_or_executor),
     db: Session = Depends(get_db),
 ):
+    approval_id = _parse_uuid_header(x_approval_id, "X-Approval-Id")
+    if role == "approval_executor" and approval_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="approval_executor calls require a valid X-Approval-Id header.",
+        )
+
     payload_dict = body.model_dump(mode="json")
+    received_args = {"order_ref": order_ref, "reason": body.reason}
+    if approval_id is not None:
+        _verify_approval_binding(
+            db,
+            approval_id=approval_id,
+            tool_name="cancel_order",
+            ticket_id=body.ticket_id,
+            idempotency_key=idempotency_key or "",
+            received_args=received_args,
+        )
+
+    def _authorize_replay(session: Session) -> None:
+        _check_order_access(session, order_ref, body.ticket_id)
+        if approval_id is not None:
+            _verify_approval_binding(
+                session,
+                approval_id=approval_id,
+                tool_name="cancel_order",
+                ticket_id=body.ticket_id,
+                idempotency_key=idempotency_key or "",
+                received_args=received_args,
+            )
 
     def _op(session: Session) -> IdempotentResult:
+        approval: ApprovalRequest | None = None
+        if approval_id is not None:
+            approval = _claim_approval_for_execution(
+                session,
+                approval_id=approval_id,
+                tool_name="cancel_order",
+                ticket_id=body.ticket_id,
+                idempotency_key=idempotency_key or "",
+                received_args=received_args,
+            )
+
         ticket = _resolve_ticket(session, body.ticket_id)
         order = _find_order_by_ref(session, order_ref, for_update=True)
         if order is None or order.customer_id != ticket.customer_id:
@@ -533,11 +787,17 @@ def cancel_order(
             status=order.status,
             payment_status=payment_status,
             reason=body.reason,
-        )
-        return IdempotentResult(
-            status_code=status.HTTP_200_OK,
-            body=out.model_dump(mode="json"),
-        )
+        ).model_dump(mode="json")
+
+        if approval is not None:
+            now = datetime.now(UTC)
+            approval.status = "executed"
+            approval.executed_at = now
+            approval.execution_result = out
+            approval.updated_at = now
+            session.flush()
+
+        return IdempotentResult(status_code=status.HTTP_200_OK, body=out)
 
     return run_idempotent(
         db,
@@ -547,9 +807,326 @@ def cancel_order(
         payload=payload_dict,
         caller_role=role,
         ticket_id=str(body.ticket_id),
-        authorize_replay=lambda s: _check_order_access(s, order_ref, body.ticket_id),
+        authorize_replay=_authorize_replay,
+        on_failure=(
+            (lambda s, exc: _mark_approval_failed_outside_savepoint(s, approval_id, exc))
+            if approval_id is not None
+            else None
+        ),
         fn=_op,
     )
+
+
+@app.post("/outbox/emails", status_code=status.HTTP_201_CREATED)
+def send_external_email_outbox(
+    body: OutboxEmailCreate,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_approval_id: str | None = Header(default=None, alias="X-Approval-Id"),
+    role: ServiceRole = Depends(require_admin_or_executor),
+    db: Session = Depends(get_db),
+):
+    approval_id = _parse_uuid_header(x_approval_id, "X-Approval-Id")
+    if approval_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="send_external_email requires a valid X-Approval-Id header.",
+        )
+
+    payload_dict = body.model_dump(mode="json")
+    received_args = {"subject": body.subject, "body": body.body}
+    _verify_approval_binding(
+        db,
+        approval_id=approval_id,
+        tool_name="send_external_email",
+        ticket_id=body.ticket_id,
+        idempotency_key=idempotency_key or "",
+        received_args=received_args,
+    )
+
+    def _authorize_replay(session: Session) -> None:
+        _verify_approval_binding(
+            session,
+            approval_id=approval_id,
+            tool_name="send_external_email",
+            ticket_id=body.ticket_id,
+            idempotency_key=idempotency_key or "",
+            received_args=received_args,
+        )
+
+    def _op(session: Session) -> IdempotentResult:
+        approval = _claim_approval_for_execution(
+            session,
+            approval_id=approval_id,
+            tool_name="send_external_email",
+            ticket_id=body.ticket_id,
+            idempotency_key=idempotency_key or "",
+            received_args=received_args,
+        )
+        ticket = _resolve_ticket(session, body.ticket_id)
+        customer = session.get(Customer, ticket.customer_id)
+        if customer is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Customer not found.")
+
+        email_row = OutboxEmail(
+            ticket_id=ticket.id,
+            recipient_email=customer.email,
+            subject=body.subject,
+            body=body.body,
+            approval_id=approval.id,
+            idempotency_key=(idempotency_key or "").strip(),
+        )
+        session.add(email_row)
+        session.flush()
+
+        out = OutboxEmailOut.model_validate(email_row).model_dump(mode="json")
+        now = datetime.now(UTC)
+        approval.status = "executed"
+        approval.executed_at = now
+        approval.execution_result = out
+        approval.updated_at = now
+        session.flush()
+
+        return IdempotentResult(status_code=status.HTTP_201_CREATED, body=out)
+
+    return run_idempotent(
+        db,
+        idempotency_key=idempotency_key,
+        method=request.method,
+        path=request.url.path,
+        payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(body.ticket_id),
+        authorize_replay=_authorize_replay,
+        on_failure=lambda s, exc: _mark_approval_failed_outside_savepoint(s, approval_id, exc),
+        fn=_op,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Approvals admin & executor-status endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/approvals", response_model=list[ApprovalOut])
+def list_approvals(
+    status_filter: str | None = Query(default=None, alias="status"),
+    ticket_id: uuid.UUID | None = Query(default=None),
+    run_id: uuid.UUID | None = Query(default=None),
+    _role: ServiceRole = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> list[ApprovalOut]:
+    stmt = select(ApprovalRequest)
+    if status_filter is not None:
+        stmt = stmt.where(ApprovalRequest.status == status_filter)
+    if ticket_id is not None:
+        stmt = stmt.where(ApprovalRequest.ticket_id == ticket_id)
+    if run_id is not None:
+        stmt = stmt.where(ApprovalRequest.run_id == run_id)
+    rows = db.execute(stmt.order_by(ApprovalRequest.created_at.desc())).scalars().all()
+    return [_serialize_approval(db, r) for r in rows]
+
+
+@app.get("/approvals/{approval_id}", response_model=ApprovalOut)
+def get_approval(
+    approval_id: uuid.UUID,
+    _role: ServiceRole = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> ApprovalOut:
+    approval = db.get(ApprovalRequest, approval_id)
+    if approval is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
+    return _serialize_approval(db, approval)
+
+
+@app.get("/approvals/{approval_id}/status", response_model=ApprovalStatusOut)
+def get_approval_status(
+    approval_id: uuid.UUID,
+    _role: ServiceRole = Depends(require_admin_or_executor),
+    db: Session = Depends(get_db),
+) -> ApprovalStatusOut:
+    """Executor-readable status check for resolving unknown outcomes after timeouts/5xx."""
+    approval = db.get(ApprovalRequest, approval_id)
+    if approval is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
+    return ApprovalStatusOut(
+        id=approval.id,
+        status=approval.status,
+        execution_result=approval.execution_result,
+        executed_at=approval.executed_at,
+        expires_at=approval.expires_at,
+    )
+
+
+@app.post("/approvals/{approval_id}/approve", response_model=ApprovalOut)
+def approve_request(
+    approval_id: uuid.UUID,
+    body: ApprovalDecisionRequest,
+    _role: ServiceRole = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> ApprovalOut:
+    approval = db.execute(
+        select(ApprovalRequest).where(ApprovalRequest.id == approval_id).with_for_update()
+    ).scalar_one_or_none()
+    if approval is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
+
+    now = datetime.now(UTC)
+    if approval.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval cannot be approved from status {approval.status!r}.",
+        )
+    if approval.expires_at <= now:
+        approval.status = "expired"
+        approval.updated_at = now
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval has expired and cannot be approved.",
+        )
+
+    approval.status = "approved"
+    approval.decided_by = body.decided_by
+    approval.decided_at = now
+    approval.decision_reason = body.reason
+    approval.updated_at = now
+
+    # Transition the paused run back to queued in the SAME transaction.
+    run = db.execute(
+        select(AgentRun).where(AgentRun.id == approval.run_id).with_for_update()
+    ).scalar_one_or_none()
+    traceparent = run.traceparent if run is not None else None
+    if run is not None and run.status == "needs_approval":
+        pending_step = db.execute(
+            select(AgentStep)
+            .where(AgentStep.run_id == run.id, AgentStep.phase == "needs_approval")
+            .options(selectinload(AgentStep.tool_calls))
+            .order_by(AgentStep.step_index.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if pending_step is not None:
+            for tc in pending_step.tool_calls:
+                if tc.id == approval.tool_call_id:
+                    tc.status = "approved_pending_execution"
+                    tc.updated_at = now
+                elif tc.status == "skipped_for_approval":
+                    tc.status = "planned"
+                    tc.updated_at = now
+            pending_step.phase = "tool_planned"
+            pending_step.updated_at = now
+        run.status = "queued"
+        run.pending_approval_call = None
+        run.worker_id = None
+        run.lease_expires_at = None
+        run.updated_at = now
+
+    db.commit()
+    db.refresh(approval)
+
+    record_approval_wait_span(
+        parent_traceparent=traceparent,
+        run_id=str(approval.run_id),
+        approval_id=str(approval.id),
+        tool_name=approval.tool_name,
+        outcome="approved",
+        created_at=approval.created_at,
+        decided_at=now,
+    )
+    return _serialize_approval(db, approval)
+
+
+@app.post("/approvals/{approval_id}/reject", response_model=ApprovalOut)
+def reject_request(
+    approval_id: uuid.UUID,
+    body: ApprovalDecisionRequest,
+    _role: ServiceRole = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> ApprovalOut:
+    approval = db.execute(
+        select(ApprovalRequest).where(ApprovalRequest.id == approval_id).with_for_update()
+    ).scalar_one_or_none()
+    if approval is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found.")
+
+    now = datetime.now(UTC)
+    if approval.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval cannot be rejected from status {approval.status!r}.",
+        )
+    if approval.expires_at <= now:
+        approval.status = "expired"
+        approval.updated_at = now
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval has expired.",
+        )
+
+    approval.status = "rejected"
+    approval.decided_by = body.decided_by
+    approval.decided_at = now
+    approval.decision_reason = body.reason
+    approval.updated_at = now
+
+    run = db.execute(
+        select(AgentRun).where(AgentRun.id == approval.run_id).with_for_update()
+    ).scalar_one_or_none()
+    traceparent = run.traceparent if run is not None else None
+    if run is not None and run.status == "needs_approval":
+        pending_step = db.execute(
+            select(AgentStep)
+            .where(AgentStep.run_id == run.id, AgentStep.phase == "needs_approval")
+            .options(selectinload(AgentStep.tool_calls))
+            .order_by(AgentStep.step_index.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if pending_step is not None:
+            for tc in sorted(pending_step.tool_calls, key=lambda c: c.call_index):
+                if tc.id == approval.tool_call_id or tc.status == "awaiting_approval":
+                    tc.status = "observed"
+                    tc.is_error = True
+                    tc.error_code = "approval_rejected"
+                    tc.retryable = False
+                    tc.result = {
+                        "error": "approval_rejected",
+                        "retryable": False,
+                        "message": body.reason or "Human reviewer rejected this action.",
+                    }
+                    tc.updated_at = now
+                elif tc.status == "skipped_for_approval":
+                    tc.status = "observed"
+                    tc.is_error = True
+                    tc.error_code = "skipped_due_to_rejection"
+                    tc.retryable = False
+                    tc.result = {
+                        "error": "skipped_due_to_rejection",
+                        "retryable": False,
+                        "message": "Skipped because a preceding approval-required call was rejected.",
+                    }
+                    tc.updated_at = now
+            pending_step.phase = "tool_observed"
+            pending_step.updated_at = now
+        run.status = "queued"
+        run.pending_approval_call = None
+        run.worker_id = None
+        run.lease_expires_at = None
+        run.updated_at = now
+
+    db.commit()
+    db.refresh(approval)
+
+    record_approval_wait_span(
+        parent_traceparent=traceparent,
+        run_id=str(approval.run_id),
+        approval_id=str(approval.id),
+        tool_name=approval.tool_name,
+        outcome="rejected",
+        created_at=approval.created_at,
+        decided_at=now,
+    )
+    return _serialize_approval(db, approval)
 
 
 # ---------------------------------------------------------------------------

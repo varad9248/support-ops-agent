@@ -19,6 +19,7 @@ os.environ.setdefault("ENV", "test")
 os.environ.setdefault("API_ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("API_MCP_TOKEN", "test-mcp-token")
 os.environ.setdefault("MCP_RUNTIME_TOKEN", "test-mcp-runtime-token")
+os.environ.setdefault("API_APPROVAL_EXECUTOR_TOKEN", "test-approval-executor-token")
 
 from scripts.seed import seed_database  # noqa: E402
 from support_ops.api.main import app  # noqa: E402
@@ -31,6 +32,8 @@ get_sessionmaker.cache_clear()
 
 TRUNCATE_SQL = """
 TRUNCATE TABLE
+    outbox_emails,
+    approval_requests,
     agent_tool_calls,
     agent_steps,
     agent_runs,

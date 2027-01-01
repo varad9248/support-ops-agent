@@ -31,6 +31,7 @@ jobs:
       API_ADMIN_TOKEN: test-admin-token
       API_MCP_TOKEN: test-mcp-token
       MCP_RUNTIME_TOKEN: test-mcp-runtime-token
+      API_APPROVAL_EXECUTOR_TOKEN: test-approval-executor-token
 
     steps:
       - uses: actions/checkout@v4

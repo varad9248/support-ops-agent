@@ -16,6 +16,7 @@ def test_validate_startup_secrets_rejects_defaults_outside_dev(monkeypatch: pyte
     monkeypatch.delenv("API_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("API_MCP_TOKEN", raising=False)
     monkeypatch.delenv("MCP_RUNTIME_TOKEN", raising=False)
+    monkeypatch.delenv("API_APPROVAL_EXECUTOR_TOKEN", raising=False)
 
     # Allowed in dev/test
     validate_startup_secrets(Settings(env="development"))
@@ -33,16 +34,18 @@ def test_validate_startup_secrets_rejects_defaults_outside_dev(monkeypatch: pyte
                 api_admin_token="same-secret",
                 api_mcp_token="same-secret",
                 mcp_runtime_token="other-secret",
+                api_approval_executor_token="exec-secret",
             )
         )
 
-    # Allowed in production when all three are non-default and distinct
+    # Allowed in production when all tokens are non-default and distinct
     validate_startup_secrets(
         Settings(
             env="production",
             api_admin_token="prod-admin-secret",
             api_mcp_token="prod-mcp-secret",
             mcp_runtime_token="prod-runtime-secret",
+            api_approval_executor_token="prod-exec-secret",
         )
     )
 

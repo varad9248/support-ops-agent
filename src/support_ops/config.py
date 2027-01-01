@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 DEFAULT_ADMIN_TOKEN = "dev-admin-token-change-me"
 DEFAULT_MCP_TOKEN = "dev-mcp-token-change-me"
 DEFAULT_MCP_RUNTIME_TOKEN = "dev-mcp-runtime-token-change-me"
+DEFAULT_APPROVAL_EXECUTOR_TOKEN = "dev-approval-executor-token-change-me"
 DEV_ENVS = {"dev", "development", "test"}
 
 
@@ -25,6 +26,10 @@ class Settings(BaseSettings):
     api_admin_token: str = DEFAULT_ADMIN_TOKEN
     api_mcp_token: str = DEFAULT_MCP_TOKEN
     mcp_runtime_token: str = DEFAULT_MCP_RUNTIME_TOKEN
+    api_approval_executor_token: str = DEFAULT_APPROVAL_EXECUTOR_TOKEN
+
+    approval_ttl_minutes: int = 60
+    otel_exporter_otlp_endpoint: str = ""
 
     api_base_url: str = "http://localhost:8000"
     mcp_host: str = "0.0.0.0"
@@ -49,6 +54,19 @@ class Settings(BaseSettings):
 
 def validate_startup_secrets(settings: Settings) -> None:
     """Refuse to start outside development/test if default or duplicate tokens are configured."""
+    tokens = [
+        ("API_ADMIN_TOKEN", settings.api_admin_token),
+        ("API_MCP_TOKEN", settings.api_mcp_token),
+        ("MCP_RUNTIME_TOKEN", settings.mcp_runtime_token),
+        ("API_APPROVAL_EXECUTOR_TOKEN", settings.api_approval_executor_token),
+    ]
+    # API_APPROVAL_EXECUTOR_TOKEN must NEVER match another token, in ANY environment.
+    for name, val in tokens[:-1]:
+        if settings.api_approval_executor_token and val == settings.api_approval_executor_token:
+            raise RuntimeError(
+                f"Refusing to start: API_APPROVAL_EXECUTOR_TOKEN must not match {name}."
+            )
+
     if settings.env.strip().lower() in DEV_ENVS:
         return
 
@@ -56,6 +74,10 @@ def validate_startup_secrets(settings: Settings) -> None:
         "API_ADMIN_TOKEN": (settings.api_admin_token, DEFAULT_ADMIN_TOKEN),
         "API_MCP_TOKEN": (settings.api_mcp_token, DEFAULT_MCP_TOKEN),
         "MCP_RUNTIME_TOKEN": (settings.mcp_runtime_token, DEFAULT_MCP_RUNTIME_TOKEN),
+        "API_APPROVAL_EXECUTOR_TOKEN": (
+            settings.api_approval_executor_token,
+            DEFAULT_APPROVAL_EXECUTOR_TOKEN,
+        ),
     }
     bad = [
         name

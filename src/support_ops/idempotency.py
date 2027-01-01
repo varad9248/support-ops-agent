@@ -53,6 +53,7 @@ def run_idempotent(
     caller_role: str | None = None,
     ticket_id: str | None = None,
     authorize_replay: Callable[[Session], None] | None = None,
+    on_failure: Callable[[Session, HTTPException], None] | None = None,
     fn: Callable[[Session], IdempotentResult],
 ) -> JSONResponse:
     """Claim idempotency key, execute business write inside a savepoint, and store response in ONE DB transaction.
@@ -135,6 +136,8 @@ def run_idempotent(
             with db.begin_nested():
                 result = fn(db)
         except HTTPException as exc:
+            if on_failure is not None:
+                on_failure(db, exc)
             result = IdempotentResult(
                 status_code=exc.status_code,
                 body={"detail": exc.detail},

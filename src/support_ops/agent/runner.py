@@ -5,7 +5,7 @@ import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, Protocol
@@ -23,9 +23,16 @@ from support_ops.agent.llm import (
     ModelTurn,
     mcp_tools_to_gemini_declarations,
 )
+from support_ops.approvals import compute_args_hash
 from support_ops.config import get_settings
 from support_ops.db import get_sessionmaker
-from support_ops.models import AgentRun, AgentStep, AgentToolCall, Ticket
+from support_ops.models import AgentRun, AgentStep, AgentToolCall, ApprovalRequest, Ticket
+from support_ops.tracing import (
+    make_traceparent,
+    record_approval_wait_span,
+    start_span,
+    trace_id_hex,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -379,16 +386,12 @@ def resume_from_approval(
     run_id: uuid.UUID,
     *,
     decision: Literal["approved", "rejected"] = "rejected",
-    result: dict[str, Any] | None = None,
 ) -> AgentRun:
     """Resolve a paused needs_approval call and move the run back to queued.
 
-    - ``rejected``: records ``approval_rejected`` on the pending call, marks any subsequent
-      ``skipped_for_approval`` calls as observed with ``skipped_due_to_rejection`` so the model
-      receives a ``functionResponse`` for EVERY call in the batch, and marks step ``tool_observed``.
-    - ``approved``: records the executed ``result`` on the pending call, resets any
-      ``skipped_for_approval`` calls back to ``planned`` so the resumed worker executes them,
-      and sets the step to ``tool_planned`` (or ``tool_observed`` if none remain).
+    Never accepts a caller-supplied execution result: approved calls are marked
+    ``approved_pending_execution`` so the worker executes them through the API with
+    the exact stored arguments and idempotency key.
     """
     now = datetime.now(UTC)
     run = db.execute(
@@ -414,14 +417,12 @@ def resume_from_approval(
                     tc.is_error = True
                     tc.error_code = "approval_rejected"
                     tc.retryable = False
-                    tc.result = result or {
+                    tc.result = {
                         "error": "approval_rejected",
                         "retryable": False,
                         "message": "Human reviewer rejected this action.",
                     }
                 else:
-                    # Never invent a success result: mark pending execution so the resumed worker
-                    # executes the stored call with its exact stored args and idempotency key.
                     tc.status = "approved_pending_execution"
                     tc.is_error = None
                     tc.error_code = None
@@ -458,6 +459,86 @@ def resume_from_approval(
     db.commit()
     db.refresh(run)
     return run
+
+
+def expire_pending_approvals(db: Session) -> int:
+    """Expire untouched pending approvals and requeue their paused runs."""
+    now = datetime.now(UTC)
+    expired_rows = (
+        db.execute(
+            select(ApprovalRequest)
+            .where(
+                ApprovalRequest.status == "pending",
+                ApprovalRequest.expires_at <= now,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        .scalars()
+        .all()
+    )
+    count = 0
+    for approval in expired_rows:
+        approval.status = "expired"
+        approval.updated_at = now
+
+        run = db.execute(
+            select(AgentRun).where(AgentRun.id == approval.run_id).with_for_update()
+        ).scalar_one_or_none()
+        traceparent = run.traceparent if run is not None else None
+        if run is not None and run.status == "needs_approval":
+            pending_step = db.execute(
+                select(AgentStep)
+                .where(AgentStep.run_id == run.id, AgentStep.phase == "needs_approval")
+                .options(selectinload(AgentStep.tool_calls))
+                .order_by(AgentStep.step_index.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if pending_step is not None:
+                for tc in sorted(pending_step.tool_calls, key=lambda c: c.call_index):
+                    if tc.id == approval.tool_call_id or tc.status == "awaiting_approval":
+                        tc.status = "observed"
+                        tc.is_error = True
+                        tc.error_code = "approval_expired"
+                        tc.retryable = False
+                        tc.result = {
+                            "error": "approval_expired",
+                            "retryable": False,
+                            "message": "Approval request expired before a reviewer responded.",
+                        }
+                        tc.updated_at = now
+                    elif tc.status == "skipped_for_approval":
+                        tc.status = "observed"
+                        tc.is_error = True
+                        tc.error_code = "skipped_due_to_expiry"
+                        tc.retryable = False
+                        tc.result = {
+                            "error": "skipped_due_to_expiry",
+                            "retryable": False,
+                            "message": "Skipped because the preceding approval request expired.",
+                        }
+                        tc.updated_at = now
+                pending_step.phase = "tool_observed"
+                pending_step.updated_at = now
+            run.status = "queued"
+            run.pending_approval_call = None
+            run.worker_id = None
+            run.lease_expires_at = None
+            run.updated_at = now
+
+        record_approval_wait_span(
+            parent_traceparent=traceparent,
+            run_id=str(approval.run_id),
+            approval_id=str(approval.id),
+            tool_name=approval.tool_name,
+            outcome="expired",
+            created_at=approval.created_at,
+            decided_at=now,
+        )
+        count += 1
+
+    if count:
+        db.commit()
+    return count
 
 
 def expire_exhausted_runs(db: Session, max_claim_attempts: int) -> int:
@@ -498,6 +579,7 @@ def claim_next_run(
         else settings.agent_max_claim_attempts
     )
 
+    expire_pending_approvals(db)
     expire_exhausted_runs(db, cap)
 
     now = datetime.now(UTC)
@@ -957,7 +1039,109 @@ async def _execute_step_tool_calls(
                 raise RuntimeError(
                     f"Tool call {tool_name!r} is approved_pending_execution but no approval_executor was provided."
                 )
-            active_executor = approval_executor
+            if hasattr(approval_executor, "execute_approved"):
+                with session_factory() as db:
+                    approval_row = db.execute(
+                        select(ApprovalRequest).where(ApprovalRequest.tool_call_id == tc_id)
+                    ).scalar_one_or_none()
+                    approval_id_str = str(approval_row.id) if approval_row else None
+                if approval_id_str is None:
+                    raise RuntimeError(f"No ApprovalRequest row found for tool_call {tc_id}.")
+
+                is_error = True
+                payload: dict[str, Any] = {}
+                latency_ms = 0
+                unknown_after_retries = False
+                for attempt in range(1, max_retries + 1):
+                    with session_factory() as db:
+                        assert_lease_owner(db, run_id, worker_id)
+                        db.execute(
+                            update(AgentToolCall)
+                            .where(AgentToolCall.id == tc_id)
+                            .values(attempts=AgentToolCall.attempts + 1, updated_at=datetime.now(UTC))
+                        )
+                        db.commit()
+
+                    is_error, payload, latency_ms = await approval_executor.execute_approved(
+                        approval_id=approval_id_str,
+                        tool_name=tool_name,
+                        arguments=tool_args,
+                        ticket_id=ticket_id,
+                        idempotency_key=idem_key,
+                        timeout_seconds=tool_timeout_seconds,
+                    )
+                    if is_error and payload.get("unknown_outcome"):
+                        status_info = await approval_executor.check_approval_status(approval_id_str)
+                        if status_info is not None:
+                            if status_info.get("status") == "executed":
+                                is_error = False
+                                payload = status_info.get("execution_result") or {}
+                                break
+                            if status_info.get("status") == "execution_failed":
+                                is_error = True
+                                payload = status_info.get("execution_result") or {
+                                    "error": "execution_failed",
+                                    "retryable": False,
+                                }
+                                break
+                        if attempt < max_retries:
+                            await asyncio.sleep(_backoff_delay(attempt, backoff_base_seconds))
+                            continue
+                        unknown_after_retries = True
+                    break
+
+                if unknown_after_retries:
+                    return "outcome_unknown", {
+                        "reason": (
+                            f"Approved call {tool_name!r} (approval_id={approval_id_str}) "
+                            "had an unknown outcome after retries; manual verification required."
+                        )
+                    }
+            else:
+                is_error, payload, latency_ms = await _execute_tool_with_retries(
+                    mcp_executor=approval_executor,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    tc_id=tc_id,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    ticket_id=ticket_id,
+                    idempotency_key=idem_key,
+                    timeout_seconds=tool_timeout_seconds,
+                    max_retries=max_retries,
+                    backoff_base_seconds=backoff_base_seconds,
+                    crash_hook=crash_hook,
+                    step_index=step_index,
+                    call_index=call_index,
+                )
+            with session_factory() as db:
+                assert_lease_owner(db, run_id, worker_id)
+                now = datetime.now(UTC)
+                db.execute(
+                    update(AgentToolCall)
+                    .where(AgentToolCall.id == tc_id)
+                    .values(
+                        status="observed",
+                        is_error=is_error,
+                        error_code=payload.get("error") if is_error else None,
+                        retryable=bool(payload.get("retryable", False)) if is_error else None,
+                        result=payload,
+                        latency_ms=latency_ms,
+                        updated_at=now,
+                    )
+                )
+                db.execute(
+                    update(AgentStep)
+                    .where(AgentStep.id == step_id)
+                    .values(tool_latency_ms=AgentStep.tool_latency_ms + latency_ms, updated_at=now)
+                )
+                db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == run_id, AgentRun.worker_id == worker_id)
+                    .values(total_latency_ms=AgentRun.total_latency_ms + latency_ms)
+                )
+                db.commit()
+            continue
         elif req_approval or tool_name in APPROVAL_REQUIRED_TOOLS or status == "awaiting_approval":
             pending = {
                 "tool_name": tool_name,
@@ -970,6 +1154,34 @@ async def _execute_step_tool_calls(
             with session_factory() as db:
                 assert_lease_owner(db, run_id, worker_id)
                 now = datetime.now(UTC)
+                expires_at = now + timedelta(minutes=get_settings().approval_ttl_minutes)
+                args_hash = compute_args_hash(
+                    tool_name=tool_name,
+                    ticket_id=ticket_id,
+                    idempotency_key=idem_key,
+                    args=tool_args,
+                )
+                existing_approval = db.execute(
+                    select(ApprovalRequest).where(ApprovalRequest.tool_call_id == tc_id)
+                ).scalar_one_or_none()
+                if existing_approval is None:
+                    approval_row = ApprovalRequest(
+                        run_id=run_id,
+                        ticket_id=uuid.UUID(ticket_id),
+                        tool_call_id=tc_id,
+                        tool_name=tool_name,
+                        exact_args=tool_args,
+                        args_hash=args_hash,
+                        idempotency_key=idem_key,
+                        status="pending",
+                        expires_at=expires_at,
+                    )
+                    db.add(approval_row)
+                    db.flush()
+                    pending["approval_id"] = str(approval_row.id)
+                else:
+                    pending["approval_id"] = str(existing_approval.id)
+
                 db.execute(
                     update(AgentToolCall)
                     .where(AgentToolCall.id == tc_id)
@@ -1167,6 +1379,31 @@ async def run_agent_loop(
     )
 
     try:
+        # Persist or restore the W3C trace context so pause -> approval -> resume is ONE trace.
+        with session_factory() as db:
+            run_row = db.get(AgentRun, run_id)
+            existing_tp = run_row.traceparent if run_row is not None else None
+
+        span_stack = ExitStack()
+        run_span = span_stack.enter_context(
+            start_span(
+                "agent.run",
+                parent_traceparent=existing_tp,
+                attributes={"run_id": str(run_id), "worker_id": worker_id},
+            )
+        )
+        if not existing_tp:
+            new_tp = make_traceparent(run_span)
+            new_tid = trace_id_hex(run_span)
+            if new_tp and new_tid:
+                with session_factory() as db:
+                    db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.id == run_id, AgentRun.traceparent.is_(None))
+                        .values(trace_id=new_tid, traceparent=new_tp)
+                    )
+                    db.commit()
+
         # Check if an earlier crash left a successful escalate_ticket already observed
         # before even needing to contact the MCP server or LLM!
         with session_factory() as db:
@@ -1269,7 +1506,7 @@ async def run_agent_loop(
                 has_draft = _has_saved_draft_reply(db, run_id)
 
             if incomplete_step is not None:
-                outcome, _pending = await _execute_step_tool_calls(
+                outcome, extra = await _execute_step_tool_calls(
                     run_id=run_id,
                     worker_id=worker_id,
                     step_id=incomplete_step.id,
@@ -1286,6 +1523,20 @@ async def run_agent_loop(
                 if outcome in ("needs_approval", "escalated"):
                     with session_factory() as db:
                         return db.get(AgentRun, run_id)
+                if outcome == "outcome_unknown":
+                    return await _run_runtime_escalation(
+                        run_id=run_id,
+                        worker_id=worker_id,
+                        ticket_id=ticket_id_str,
+                        reason=str((extra or {}).get("reason") or "Unknown approval execution outcome."),
+                        model_name=model_name,
+                        next_step_index=current_step + 1,
+                        mcp_executor=mcp_executor,
+                        timeout_seconds=settings.agent_tool_timeout_seconds,
+                        max_retries=settings.agent_max_retries,
+                        backoff_base_seconds=settings.agent_backoff_base_seconds,
+                        crash_hook=crash_hook,
+                    )
                 continue
 
             stuck_reason = _detect_stuck_loop(steps)
@@ -1468,6 +1719,8 @@ async def run_agent_loop(
                 )
                 db.commit()
     finally:
+        if "span_stack" in locals():
+            span_stack.close()
         stop_hb.set()
         hb_task.cancel()
         with suppress(asyncio.CancelledError):

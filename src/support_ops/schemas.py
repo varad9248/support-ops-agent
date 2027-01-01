@@ -153,3 +153,59 @@ class TicketNoteCreate(BaseModel):
 class TicketEscalateRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
     priority: Literal["normal", "high", "urgent"] = "high"
+
+
+class OutboxEmailCreate(BaseModel):
+    ticket_id: uuid.UUID
+    subject: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=10000)
+
+
+class OutboxEmailOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    ticket_id: uuid.UUID
+    recipient_email: str
+    subject: str
+    body: str
+    approval_id: uuid.UUID
+    idempotency_key: str
+    created_at: datetime
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decided_by: str = Field(min_length=1, max_length=200)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ApprovalOut(BaseModel):
+    id: uuid.UUID
+    run_id: uuid.UUID
+    ticket_id: uuid.UUID
+    tool_call_id: uuid.UUID
+    tool_name: str
+    exact_args: dict
+    args_hash: str
+    idempotency_key: str
+    status: str
+    expires_at: datetime
+    decided_by: str | None
+    decided_at: datetime | None
+    decision_reason: str | None
+    executed_at: datetime | None
+    execution_result: dict | None
+    created_at: datetime
+    updated_at: datetime
+    # Enriched reviewer preview fields
+    order_ref: str | None = None
+    amount: str | None = None
+    recipient_email: str | None = None
+
+
+class ApprovalStatusOut(BaseModel):
+    id: uuid.UUID
+    status: str
+    execution_result: dict | None
+    executed_at: datetime | None
+    expires_at: datetime

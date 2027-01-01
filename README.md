@@ -30,6 +30,12 @@ No agent loop, LLM calls, approvals UI, or Gmail/Sheets integration are included
 - **Money representation**: All MCP tool inputs and outputs use exact decimal strings (e.g. `"25.00"`), never floats.
 - **MCP idempotency**: The MCP server never generates `Idempotency-Key`; safe-write tools require it from the runtime header and reject calls without it.
 
+## Approval & Tracing Notes (Milestone 3)
+
+- **Self-reported `decided_by`:** Because `API_ADMIN_TOKEN` is a shared service token in this milestone, `decided_by` on `POST /approvals/{id}/approve` and `/reject` is self-reported by the caller and is not backed by per-user identity.
+- **Credential separation:** Only the worker process and the API (for verification) hold `API_APPROVAL_EXECUTOR_TOKEN`. It is intentionally omitted from the `mcp` container, model context, database, logs, and OpenTelemetry spans. Startup fails if `API_APPROVAL_EXECUTOR_TOKEN` matches any other token.
+- **Local tracing:** Docker Compose runs Jaeger on `http://127.0.0.1:16686` (OTLP/HTTP on `http://127.0.0.1:4318`). Tracing is fault-isolated so Jaeger being down never fails a run.
+
 ## Quick Start (Docker Compose)
 
 ```bash
