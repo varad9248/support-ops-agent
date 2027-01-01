@@ -69,6 +69,27 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Support Ops Sandbox API", version="0.1.0", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def _trace_api_requests(request: Request, call_next):
+    import time as _time
+
+    tp = request.headers.get("traceparent")
+    start = _time.monotonic()
+    with start_span(
+        "api.request",
+        parent_traceparent=tp,
+        attributes={
+            "http.method": request.method,
+            "http.route": request.url.path,
+        },
+    ) as sp:
+        response = await call_next(request)
+        sp.set_attribute("http.status_code", response.status_code)
+        sp.set_attribute("latency_ms", int((_time.monotonic() - start) * 1000))
+        sp.set_attribute("outcome", "error" if response.status_code >= 400 else "ok")
+        return response
+
 NON_CANCELLABLE_STATUSES = {
     "partially_shipped",
     "shipped",

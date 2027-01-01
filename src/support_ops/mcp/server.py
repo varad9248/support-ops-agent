@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from support_ops.config import get_settings, validate_startup_secrets
+from support_ops.tracing import init_tracing, make_traceparent, start_span
 
 ORDER_NUMBER_RE = re.compile(r"^ORD-[0-9A-Za-z-]+$")
 
@@ -172,6 +173,9 @@ def _api_headers(ticket_id: str, idempotency_key: str | None = None) -> dict[str
     }
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
+    tp = make_traceparent()
+    if tp:
+        headers["traceparent"] = tp
     return headers
 
 
@@ -252,6 +256,12 @@ class RuntimeBearerAuthMiddleware:
                 )
                 await resp(scope, receive, send)
                 return
+            tp = headers.get(b"traceparent", b"").decode("latin-1") or None
+            start = __import__("time").monotonic()
+            with start_span("mcp.request", parent_traceparent=tp, attributes={"http.method": scope.get("method", "")}) as sp:
+                await self.app(scope, receive, send)
+                sp.set_attribute("latency_ms", int((__import__("time").monotonic() - start) * 1000))
+            return
         await self.app(scope, receive, send)
 
 
@@ -421,6 +431,7 @@ def build_mcp_asgi_app(
 def main() -> None:
     settings = get_settings()
     validate_startup_secrets(settings)
+    init_tracing(service_name="support-ops-mcp")
     app = build_mcp_asgi_app(host=settings.mcp_host)
     uvicorn.run(app, host=settings.mcp_host, port=settings.mcp_port)
 

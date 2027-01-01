@@ -23,7 +23,7 @@ from support_ops.agent.llm import (
     ModelTurn,
     mcp_tools_to_gemini_declarations,
 )
-from support_ops.approvals import compute_args_hash
+from support_ops.approvals import compute_args_hash, validate_approval_tool_args
 from support_ops.config import get_settings
 from support_ops.db import get_sessionmaker
 from support_ops.models import AgentRun, AgentStep, AgentToolCall, ApprovalRequest, Ticket
@@ -127,6 +127,9 @@ class StreamableHTTPMCPExecutor:
 
     async def list_tools(self) -> list[dict[str, Any]]:
         headers = {"Authorization": f"Bearer {self.runtime_token}"}
+        tp = make_traceparent()
+        if tp:
+            headers["traceparent"] = tp
         last_http_status: list[int] = []
 
         async def _record_status(response: httpx.Response) -> None:
@@ -189,6 +192,9 @@ class StreamableHTTPMCPExecutor:
             "X-Ticket-Id": ticket_id,
             "Idempotency-Key": idempotency_key,
         }
+        tp = make_traceparent()
+        if tp:
+            headers["traceparent"] = tp
         last_http_status: list[int] = []
 
         async def _record_status(response: httpx.Response) -> None:
@@ -1143,6 +1149,31 @@ async def _execute_step_tool_calls(
                 db.commit()
             continue
         elif req_approval or tool_name in APPROVAL_REQUIRED_TOOLS or status == "awaiting_approval":
+            # Validate approval-required arguments BEFORE creating an ApprovalRequest or pausing.
+            arg_err = validate_approval_tool_args(tool_name, tool_args)
+            if arg_err is not None:
+                err_payload = {
+                    "error": "invalid_tool_call",
+                    "retryable": False,
+                    "message": arg_err,
+                }
+                with session_factory() as db:
+                    assert_lease_owner(db, run_id, worker_id)
+                    db.execute(
+                        update(AgentToolCall)
+                        .where(AgentToolCall.id == tc_id)
+                        .values(
+                            status="observed",
+                            is_error=True,
+                            error_code="invalid_tool_call",
+                            retryable=False,
+                            result=err_payload,
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
+                    db.commit()
+                continue
+
             pending = {
                 "tool_name": tool_name,
                 "args": tool_args,
@@ -1246,22 +1277,35 @@ async def _execute_step_tool_calls(
                 db.commit()
             continue
 
-        is_error, payload, latency_ms = await _execute_tool_with_retries(
-            mcp_executor=active_executor,
-            run_id=run_id,
-            worker_id=worker_id,
-            tc_id=tc_id,
-            tool_name=tool_name,
-            tool_args=tool_args,
-            ticket_id=ticket_id,
-            idempotency_key=idem_key,
-            timeout_seconds=tool_timeout_seconds,
-            max_retries=max_retries,
-            backoff_base_seconds=backoff_base_seconds,
-            crash_hook=crash_hook,
-            step_index=step_index,
-            call_index=call_index,
-        )
+        with start_span(
+            "tool.execute",
+            attributes={
+                "run_id": str(run_id),
+                "step_index": step_index,
+                "call_index": call_index,
+                "tool_name": tool_name,
+            },
+        ) as tool_span:
+            is_error, payload, latency_ms = await _execute_tool_with_retries(
+                mcp_executor=active_executor,
+                run_id=run_id,
+                worker_id=worker_id,
+                tc_id=tc_id,
+                tool_name=tool_name,
+                tool_args=tool_args,
+                ticket_id=ticket_id,
+                idempotency_key=idem_key,
+                timeout_seconds=tool_timeout_seconds,
+                max_retries=max_retries,
+                backoff_base_seconds=backoff_base_seconds,
+                crash_hook=crash_hook,
+                step_index=step_index,
+                call_index=call_index,
+            )
+            tool_span.set_attribute("latency_ms", latency_ms)
+            tool_span.set_attribute("outcome", "error" if is_error else "ok")
+            if is_error and isinstance(payload, dict) and payload.get("error"):
+                tool_span.set_attribute("error_code", str(payload["error"]))
 
         with session_factory() as db:
             assert_lease_owner(db, run_id, worker_id)
@@ -1573,23 +1617,48 @@ async def run_agent_loop(
             contents = _build_contents(ticket, steps)
             turn: ModelTurn | None = None
             last_llm_err: LLMError | None = None
-            for attempt in range(1, settings.agent_max_retries + 1):
-                with session_factory() as db:
-                    assert_lease_owner(db, run_id, worker_id)
-                try:
-                    turn = await llm_client.generate(
-                        system_instruction=SYSTEM_INSTRUCTION,
-                        contents=contents,
-                        tools=gemini_tools,
-                        timeout_seconds=settings.agent_model_timeout_seconds,
-                    )
-                    last_llm_err = None
-                    break
-                except LLMError as exc:
-                    last_llm_err = exc
-                    if not exc.retryable or attempt >= settings.agent_max_retries:
+            with start_span(
+                "llm.generate",
+                attributes={
+                    "run_id": str(run_id),
+                    "step_index": current_step + 1,
+                    "model": llm_client.model_name,
+                },
+            ) as llm_span:
+                retry_count = 0
+                for attempt in range(1, settings.agent_max_retries + 1):
+                    with session_factory() as db:
+                        assert_lease_owner(db, run_id, worker_id)
+                    try:
+                        turn = await llm_client.generate(
+                            system_instruction=SYSTEM_INSTRUCTION,
+                            contents=contents,
+                            tools=gemini_tools,
+                            timeout_seconds=settings.agent_model_timeout_seconds,
+                        )
+                        last_llm_err = None
                         break
-                    await asyncio.sleep(_backoff_delay(attempt, settings.agent_backoff_base_seconds))
+                    except LLMError as exc:
+                        last_llm_err = exc
+                        if not exc.retryable or attempt >= settings.agent_max_retries:
+                            break
+                        retry_count += 1
+                        await asyncio.sleep(_backoff_delay(attempt, settings.agent_backoff_base_seconds))
+                llm_span.set_attribute("retry_count", retry_count)
+                if turn is not None:
+                    step_cost_preview = _compute_cost(
+                        turn.input_tokens, turn.output_tokens, turn.thought_tokens
+                    )
+                    llm_span.set_attribute("input_tokens", turn.input_tokens)
+                    llm_span.set_attribute("output_tokens", turn.output_tokens)
+                    llm_span.set_attribute("thought_tokens", turn.thought_tokens)
+                    llm_span.set_attribute("cost_usd", str(step_cost_preview))
+                    llm_span.set_attribute("latency_ms", turn.latency_ms)
+                    llm_span.set_attribute("outcome", "ok")
+                else:
+                    llm_span.set_attribute("outcome", "error")
+                    if last_llm_err is not None:
+                        llm_span.set_attribute("error_code", last_llm_err.error_code)
 
             if turn is None:
                 err = last_llm_err or LLMError("unknown_model_error", "Model failed.", retryable=False)
