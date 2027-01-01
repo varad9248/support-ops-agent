@@ -14,7 +14,7 @@ from mcp.client.streamable_http import streamable_http_client
 from scripts.seed import ALICE_ID, TCK_2001_ID, TCK_2003_ID
 from support_ops.api.main import app as api_app
 from support_ops.config import get_settings
-from support_ops.mcp.server import build_mcp_server
+from support_ops.mcp.server import build_mcp_asgi_app
 
 
 def _free_port() -> int:
@@ -45,12 +45,7 @@ def live_mcp_url() -> Generator[str, None, None]:
     settings.api_base_url = f"http://127.0.0.1:{api_port}"
 
     api_server, api_thread = _run_uvicorn(api_app, api_port)
-    mcp_server_obj = build_mcp_server()
-    mcp_app = mcp_server_obj.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-        host="127.0.0.1",
-    )
+    mcp_app = build_mcp_asgi_app(host="127.0.0.1")
     mcp_server, mcp_thread = _run_uvicorn(mcp_app, mcp_port)
 
     try:
@@ -63,13 +58,19 @@ def live_mcp_url() -> Generator[str, None, None]:
         settings.api_base_url = prev_base_url
 
 
+def _runtime_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    base = {"Authorization": f"Bearer {get_settings().mcp_runtime_token}"}
+    if extra:
+        base.update(extra)
+    return base
+
+
 def _extract_payload(result: Any) -> dict[str, Any]:
     if getattr(result, "structured_content", None) is not None:
         return result.structured_content
     if getattr(result, "structuredContent", None) is not None:
         return result.structuredContent
-    text = result.content[0].text
-    return json.loads(text)
+    return json.loads(result.content[0].text)
 
 
 async def _call_tool(
@@ -77,18 +78,33 @@ async def _call_tool(
     tool_name: str,
     arguments: dict[str, Any],
     headers: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    async with httpx.AsyncClient(headers=headers or {}, timeout=15.0) as http_client:
+) -> tuple[bool, dict[str, Any]]:
+    async with httpx.AsyncClient(headers=_runtime_headers(headers), timeout=15.0) as http_client:
         async with streamable_http_client(url, http_client=http_client) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 result = await session.call_tool(tool_name, arguments)
-                return _extract_payload(result)
+                is_err = bool(getattr(result, "is_error", getattr(result, "isError", False)))
+                return is_err, _extract_payload(result)
+
+
+@pytest.mark.asyncio
+async def test_mcp_requires_runtime_bearer_token(live_mcp_url: str):
+    async with httpx.AsyncClient(timeout=10.0) as hc:
+        r_missing = await hc.post(live_mcp_url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert r_missing.status_code == 401
+
+        r_wrong = await hc.post(
+            live_mcp_url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            headers={"Authorization": "Bearer wrong-runtime-token"},
+        )
+        assert r_wrong.status_code == 401
 
 
 @pytest.mark.asyncio
 async def test_mcp_tool_schemas_hide_context_and_use_decimal_strings(live_mcp_url: str):
-    async with httpx.AsyncClient(timeout=15.0) as http_client:
+    async with httpx.AsyncClient(headers=_runtime_headers(), timeout=15.0) as http_client:
         async with streamable_http_client(live_mcp_url, http_client=http_client) as (
             read,
             write,
@@ -128,16 +144,34 @@ async def test_mcp_tool_schemas_hide_context_and_use_decimal_strings(live_mcp_ur
 
 @pytest.mark.asyncio
 async def test_mcp_missing_and_invalid_ticket_header(live_mcp_url: str):
-    missing = await _call_tool(live_mcp_url, "get_order", {"order_ref": "ORD-1001"})
+    is_err, missing = await _call_tool(live_mcp_url, "get_order", {"order_ref": "ORD-1001"})
+    assert is_err is True
     assert missing["error"] == "missing_ticket_context"
+    assert missing["retryable"] is False
 
-    invalid = await _call_tool(
+    is_err, invalid = await _call_tool(
         live_mcp_url,
         "get_order",
         {"order_ref": "ORD-1001"},
         headers={"X-Ticket-Id": "not-a-uuid"},
     )
+    assert is_err is True
     assert invalid["error"] == "invalid_ticket_id"
+    assert invalid["retryable"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_ref", ["../health", "ORD-1001/refunds", "ORD-1001?x=1", "bad ref", ""])
+async def test_mcp_validates_order_ref_before_request(live_mcp_url: str, bad_ref: str):
+    is_err, payload = await _call_tool(
+        live_mcp_url,
+        "get_order",
+        {"order_ref": bad_ref},
+        headers={"X-Ticket-Id": str(TCK_2001_ID)},
+    )
+    assert is_err is True
+    assert payload["error"] == "invalid_order_ref"
+    assert payload["retryable"] is False
 
 
 @pytest.mark.asyncio
@@ -152,79 +186,93 @@ async def test_mcp_missing_and_invalid_ticket_header(live_mcp_url: str):
 async def test_mcp_refuses_approval_required_tools(
     live_mcp_url: str, tool_name: str, args: dict[str, Any]
 ):
-    payload = await _call_tool(
+    is_err, payload = await _call_tool(
         live_mcp_url,
         tool_name,
         args,
         headers={"X-Ticket-Id": str(TCK_2001_ID)},
     )
+    assert is_err is True
     assert payload["error"] == "approval_execution_disabled"
+    assert payload["retryable"] is False
     assert payload["tool"] == tool_name
     assert "Milestone 3" in payload["message"]
 
 
 @pytest.mark.asyncio
 async def test_mcp_issue_refund_rejects_bad_decimal_string(live_mcp_url: str):
-    payload = await _call_tool(
+    is_err, payload = await _call_tool(
         live_mcp_url,
         "issue_refund",
         {"order_ref": "ORD-1001", "amount": "not-a-number", "reason": "test"},
         headers={"X-Ticket-Id": str(TCK_2001_ID)},
     )
+    assert is_err is True
     assert payload["error"] == "invalid_amount"
+    assert payload["retryable"] is False
 
 
 @pytest.mark.asyncio
 async def test_mcp_reads_and_cross_customer_block_over_streamable_http(live_mcp_url: str):
     alice_headers = {"X-Ticket-Id": str(TCK_2001_ID)}
 
-    order = await _call_tool(
+    is_err, order = await _call_tool(
         live_mcp_url, "get_order", {"order_ref": "ORD-1001"}, headers=alice_headers
     )
+    assert is_err is False
     assert order["order_number"] == "ORD-1001"
     assert order["total_amount"] == "120.00"
     assert isinstance(order["total_amount"], str)
 
-    policies = await _call_tool(
-        live_mcp_url, "search_policy", {"query": "return window"}, headers=alice_headers
+    is_err, policies = await _call_tool(
+        live_mcp_url,
+        "search_policy",
+        {"query": "how long can I return something after delivery?"},
+        headers=alice_headers,
     )
+    assert is_err is False
     assert len(policies["items"]) >= 1
+    assert policies["items"][0]["slug"] == "return-window-30-days"
 
-    history = await _call_tool(
+    is_err, history = await _call_tool(
         live_mcp_url, "get_customer_history", {}, headers=alice_headers
     )
+    assert is_err is False
     assert history["customer"]["id"] == str(ALICE_ID)
 
-    # Alice's ticket TCK-2003 attempting to read Bob's ORD-1005 -> 404
-    blocked = await _call_tool(
+    # Alice's ticket TCK-2003 attempting to read Bob's ORD-1005 -> isError=True, 404, non-retryable
+    is_err, blocked = await _call_tool(
         live_mcp_url,
         "get_order",
         {"order_ref": "ORD-1005"},
         headers={"X-Ticket-Id": str(TCK_2003_ID)},
     )
+    assert is_err is True
     assert blocked["error"] == "api_error"
     assert blocked["status_code"] == 404
+    assert blocked["retryable"] is False
 
 
 @pytest.mark.asyncio
 async def test_mcp_writes_require_runtime_idempotency_key_header(live_mcp_url: str):
-    # Without Idempotency-Key -> rejected by MCP without calling API
     for tool_name, args in [
         ("draft_reply", {"body": "Draft without key"}),
         ("add_internal_note", {"body": "Note without key"}),
         ("escalate_ticket", {"reason": "Need human", "priority": "urgent"}),
     ]:
-        missing = await _call_tool(
+        is_err, missing = await _call_tool(
             live_mcp_url,
             tool_name,
             args,
             headers={"X-Ticket-Id": str(TCK_2001_ID)},
         )
+        assert is_err is True
         assert missing["error"] == "missing_idempotency_key"
+        assert missing["retryable"] is False
 
-    # With Idempotency-Key -> succeeds and replays identically
     hdrs = {"X-Ticket-Id": str(TCK_2001_ID), "Idempotency-Key": "mcp-draft-1"}
-    r1 = await _call_tool(live_mcp_url, "draft_reply", {"body": "Hello Alice"}, headers=hdrs)
-    r2 = await _call_tool(live_mcp_url, "draft_reply", {"body": "Hello Alice"}, headers=hdrs)
+    is_err1, r1 = await _call_tool(live_mcp_url, "draft_reply", {"body": "Hello Alice"}, headers=hdrs)
+    is_err2, r2 = await _call_tool(live_mcp_url, "draft_reply", {"body": "Hello Alice"}, headers=hdrs)
+    assert is_err1 is False and is_err2 is False
     assert r1["kind"] == "draft_reply"
     assert r1["id"] == r2["id"]

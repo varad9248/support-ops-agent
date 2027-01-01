@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: support_ops
       POSTGRES_DB: support_ops
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,16 +21,18 @@ services:
       - path: .env
         required: false
     environment:
+      ENV: ${ENV:-development}
       DATABASE_URL: postgresql+psycopg://support_ops:support_ops@postgres:5432/support_ops
       MAX_REFUND_CAP: ${MAX_REFUND_CAP:-250.00}
       API_ADMIN_TOKEN: ${API_ADMIN_TOKEN:-dev-admin-token-change-me}
       API_MCP_TOKEN: ${API_MCP_TOKEN:-dev-mcp-token-change-me}
+      MCP_RUNTIME_TOKEN: ${MCP_RUNTIME_TOKEN:-dev-mcp-runtime-token-change-me}
     command: >
       sh -c "uv run --no-sync alembic upgrade head &&
              uv run --no-sync python scripts/seed.py &&
              uv run --no-sync uvicorn support_ops.api.main:app --host 0.0.0.0 --port 8000"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -46,13 +48,15 @@ services:
       - path: .env
         required: false
     environment:
+      ENV: ${ENV:-development}
       API_BASE_URL: http://api:8000
       API_MCP_TOKEN: ${API_MCP_TOKEN:-dev-mcp-token-change-me}
+      MCP_RUNTIME_TOKEN: ${MCP_RUNTIME_TOKEN:-dev-mcp-runtime-token-change-me}
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8001
     command: uv run --no-sync python -m support_ops.mcp.server
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
       api:
         condition: service_healthy

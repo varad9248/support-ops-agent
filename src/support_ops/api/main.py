@@ -1,14 +1,15 @@
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from support_ops.auth import ServiceRole, get_service_role, require_admin
-from support_ops.config import get_settings
+from support_ops.config import get_settings, validate_startup_secrets
 from support_ops.db import get_db
 from support_ops.idempotency import IdempotentResult, run_idempotent
 from support_ops.models import (
@@ -40,7 +41,14 @@ from support_ops.schemas import (
     fmt_money,
 )
 
-app = FastAPI(title="Support Ops Sandbox API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_startup_secrets(get_settings())
+    yield
+
+
+app = FastAPI(title="Support Ops Sandbox API", version="0.1.0", lifespan=lifespan)
 
 NON_CANCELLABLE_STATUSES = {
     "partially_shipped",
@@ -173,6 +181,28 @@ def _generate_ticket_number() -> str:
     return f"TCK-{uuid.uuid4().hex[:8].upper()}"
 
 
+def _check_order_access(db: Session, order_ref: str, ticket_id: uuid.UUID) -> None:
+    ticket = _resolve_ticket(db, ticket_id)
+    order = _find_order_by_ref(db, order_ref)
+    if order is None or order.customer_id != ticket.customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found.",
+        )
+
+
+def _check_ticket_access(
+    db: Session,
+    role: ServiceRole,
+    x_ticket_id: str | None,
+    target_ticket_id: uuid.UUID,
+) -> None:
+    trusted_ticket = _require_scoped_ticket(db, role, x_ticket_id)
+    target = _resolve_ticket(db, target_ticket_id)
+    if trusted_ticket is not None and target.customer_id != trusted_ticket.customer_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
+
+
 # ---------------------------------------------------------------------------
 # Health (unauthenticated)
 # ---------------------------------------------------------------------------
@@ -207,10 +237,7 @@ def get_order(
 
     ticket = _resolve_ticket(db, effective_ticket_id)
     order = _find_order_by_ref(db, order_ref)
-    if order is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
-    if order.customer_id != ticket.customer_id:
+    if order is None or order.customer_id != ticket.customer_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found.",
@@ -272,20 +299,65 @@ def search_policies(
     _role: ServiceRole = Depends(get_service_role),
     db: Session = Depends(get_db),
 ) -> list[PolicyOut]:
-    stmt = select(Policy).where(Policy.active.is_(True))
     query_text = q.strip()
-    if query_text:
-        pattern = f"%{query_text}%"
-        stmt = stmt.where(
-            or_(
-                Policy.title.ilike(pattern),
-                Policy.category.ilike(pattern),
-                Policy.body.ilike(pattern),
-                Policy.slug.ilike(pattern),
+    if not query_text:
+        policies = (
+            db.execute(
+                select(Policy)
+                .where(Policy.active.is_(True))
+                .order_by(Policy.category, Policy.title)
             )
+            .scalars()
+            .all()
         )
-    policies = db.execute(stmt.order_by(Policy.category, Policy.title)).scalars().all()
-    return [PolicyOut.model_validate(p) for p in policies]
+        return [PolicyOut.model_validate(p) for p in policies]
+
+    # PostgreSQL full-text search with English stemming/stopwords and ranked partial matches.
+    fts_sql = text(
+        """
+        WITH q AS (
+            SELECT
+                plainto_tsquery('english', :q) AS exact_q,
+                NULLIF(
+                    replace(plainto_tsquery('english', :q)::text, ' & ', ' | '),
+                    ''
+                )::tsquery AS partial_q
+        ),
+        docs AS (
+            SELECT
+                p.id,
+                to_tsvector(
+                    'english',
+                    coalesce(p.title, '') || ' ' ||
+                    coalesce(p.category, '') || ' ' ||
+                    coalesce(p.slug, '') || ' ' ||
+                    coalesce(p.body, '')
+                ) AS tsv
+            FROM policies p
+            WHERE p.active IS TRUE
+        )
+        SELECT
+            docs.id,
+            (
+                ts_rank_cd(docs.tsv, q.exact_q) * 2.0 +
+                ts_rank_cd(docs.tsv, q.partial_q)
+            ) AS rank
+        FROM docs, q
+        WHERE q.partial_q IS NOT NULL
+          AND docs.tsv @@ q.partial_q
+        ORDER BY rank DESC, docs.id ASC
+        """
+    )
+    rows = db.execute(fts_sql, {"q": query_text}).all()
+    if not rows:
+        return []
+
+    ordered_ids = [r[0] for r in rows]
+    policies_by_id = {
+        p.id: p
+        for p in db.execute(select(Policy).where(Policy.id.in_(ordered_ids))).scalars().all()
+    }
+    return [PolicyOut.model_validate(policies_by_id[pid]) for pid in ordered_ids if pid in policies_by_id]
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +371,7 @@ def issue_refund(
     body: RefundCreate,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    _role: ServiceRole = Depends(require_admin),
+    role: ServiceRole = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     payload_dict = body.model_dump(mode="json")
@@ -309,10 +381,7 @@ def issue_refund(
         ticket = _resolve_ticket(session, body.ticket_id)
 
         order = _find_order_by_ref(session, order_ref)
-        if order is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
-        if order.customer_id != ticket.customer_id:
+        if order is None or order.customer_id != ticket.customer_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found.",
@@ -406,6 +475,9 @@ def issue_refund(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(body.ticket_id),
+        authorize_replay=lambda s: _check_order_access(s, order_ref, body.ticket_id),
         fn=_op,
     )
 
@@ -416,7 +488,7 @@ def cancel_order(
     body: CancelOrderRequest,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    _role: ServiceRole = Depends(require_admin),
+    role: ServiceRole = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     payload_dict = body.model_dump(mode="json")
@@ -424,10 +496,7 @@ def cancel_order(
     def _op(session: Session) -> IdempotentResult:
         ticket = _resolve_ticket(session, body.ticket_id)
         order = _find_order_by_ref(session, order_ref, for_update=True)
-        if order is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
-
-        if order.customer_id != ticket.customer_id:
+        if order is None or order.customer_id != ticket.customer_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Order not found.",
@@ -476,6 +545,9 @@ def cancel_order(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(body.ticket_id),
+        authorize_replay=lambda s: _check_order_access(s, order_ref, body.ticket_id),
         fn=_op,
     )
 
@@ -490,7 +562,7 @@ def ingest_inbound_message(
     body: InboundMessageCreate,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    _role: ServiceRole = Depends(require_admin),
+    role: ServiceRole = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     payload_dict = body.model_dump(mode="json")
@@ -529,7 +601,6 @@ def ingest_inbound_message(
         try:
             session.flush()
         except IntegrityError as exc:
-            session.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Duplicate external_message_id.",
@@ -550,6 +621,7 @@ def ingest_inbound_message(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
         fn=_op,
     )
 
@@ -602,7 +674,7 @@ def create_ticket(
     body: TicketCreate,
     request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    _role: ServiceRole = Depends(require_admin),
+    role: ServiceRole = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     payload_dict = body.model_dump(mode="json")
@@ -664,6 +736,7 @@ def create_ticket(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
         fn=_op,
     )
 
@@ -704,11 +777,8 @@ def draft_reply(
     payload_dict = body.model_dump(mode="json")
 
     def _op(session: Session) -> IdempotentResult:
-        trusted_ticket = _require_scoped_ticket(session, role, x_ticket_id)
+        _check_ticket_access(session, role, x_ticket_id, ticket_id)
         ticket = _resolve_ticket(session, ticket_id)
-        if trusted_ticket is not None and ticket.customer_id != trusted_ticket.customer_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-
         msg = TicketMessage(
             ticket_id=ticket.id,
             kind="draft_reply",
@@ -728,6 +798,9 @@ def draft_reply(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(x_ticket_id.strip()) if x_ticket_id and x_ticket_id.strip() else str(ticket_id),
+        authorize_replay=lambda s: _check_ticket_access(s, role, x_ticket_id, ticket_id),
         fn=_op,
     )
 
@@ -745,11 +818,8 @@ def add_internal_note(
     payload_dict = body.model_dump(mode="json")
 
     def _op(session: Session) -> IdempotentResult:
-        trusted_ticket = _require_scoped_ticket(session, role, x_ticket_id)
+        _check_ticket_access(session, role, x_ticket_id, ticket_id)
         ticket = _resolve_ticket(session, ticket_id)
-        if trusted_ticket is not None and ticket.customer_id != trusted_ticket.customer_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-
         msg = TicketMessage(
             ticket_id=ticket.id,
             kind="internal_note",
@@ -769,6 +839,9 @@ def add_internal_note(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(x_ticket_id.strip()) if x_ticket_id and x_ticket_id.strip() else str(ticket_id),
+        authorize_replay=lambda s: _check_ticket_access(s, role, x_ticket_id, ticket_id),
         fn=_op,
     )
 
@@ -786,11 +859,8 @@ def escalate_ticket(
     payload_dict = body.model_dump(mode="json")
 
     def _op(session: Session) -> IdempotentResult:
-        trusted_ticket = _require_scoped_ticket(session, role, x_ticket_id)
+        _check_ticket_access(session, role, x_ticket_id, ticket_id)
         ticket = _resolve_ticket(session, ticket_id)
-        if trusted_ticket is not None and ticket.customer_id != trusted_ticket.customer_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ticket not found.")
-
         ticket.status = "escalated"
         ticket.priority = body.priority
         ticket.escalation_reason = body.reason
@@ -808,5 +878,8 @@ def escalate_ticket(
         method=request.method,
         path=request.url.path,
         payload=payload_dict,
+        caller_role=role,
+        ticket_id=str(x_ticket_id.strip()) if x_ticket_id and x_ticket_id.strip() else str(ticket_id),
+        authorize_replay=lambda s: _check_ticket_access(s, role, x_ticket_id, ticket_id),
         fn=_op,
     )

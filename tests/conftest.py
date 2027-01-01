@@ -15,8 +15,10 @@ os.environ.setdefault(
     "postgresql+psycopg://support_ops:support_ops@localhost:5432/support_ops",
 )
 os.environ.setdefault("MAX_REFUND_CAP", "250.00")
+os.environ.setdefault("ENV", "test")
 os.environ.setdefault("API_ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("API_MCP_TOKEN", "test-mcp-token")
+os.environ.setdefault("MCP_RUNTIME_TOKEN", "test-mcp-runtime-token")
 
 from scripts.seed import seed_database  # noqa: E402
 from support_ops.api.main import app  # noqa: E402

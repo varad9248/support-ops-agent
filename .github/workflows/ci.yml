@@ -25,10 +25,12 @@ jobs:
           --health-retries=10
 
     env:
+      ENV: test
       DATABASE_URL: postgresql+psycopg://support_ops:support_ops@localhost:5432/support_ops
       MAX_REFUND_CAP: "250.00"
       API_ADMIN_TOKEN: test-admin-token
       API_MCP_TOKEN: test-mcp-token
+      MCP_RUNTIME_TOKEN: test-mcp-runtime-token
 
     steps:
       - uses: actions/checkout@v4
