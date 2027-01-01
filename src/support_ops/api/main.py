@@ -55,6 +55,7 @@ from support_ops.schemas import (
     TicketMessageOut,
     TicketNoteCreate,
     TicketOut,
+    TicketSummaryOut,
     fmt_money,
 )
 from support_ops.tracing import init_tracing, record_approval_wait_span, start_span
@@ -457,7 +458,6 @@ def get_customer_history(
         db.execute(
             select(Ticket)
             .where(Ticket.customer_id == customer_id)
-            .options(selectinload(Ticket.messages))
             .order_by(Ticket.created_at.desc())
         )
         .scalars()
@@ -467,7 +467,7 @@ def get_customer_history(
     return CustomerHistoryOut(
         customer=CustomerOut.model_validate(customer),
         orders=[_serialize_order(o) for o in orders],
-        tickets=[TicketOut.model_validate(t) for t in tickets],
+        tickets=[TicketSummaryOut.model_validate(t) for t in tickets],
     )
 
 

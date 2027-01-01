@@ -1,8 +1,12 @@
+import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
+
+_RETRY_DELAY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s?$")
 
 
 @dataclass(frozen=True)
@@ -24,11 +28,40 @@ class ModelTurn:
 
 
 class LLMError(Exception):
-    def __init__(self, error_code: str, message: str, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        retryable: bool,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
         self.message = message
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _parse_retry_after(resp: httpx.Response) -> float | None:
+    """Extract retry delay from Gemini error details (retryDelay) or Retry-After header."""
+    try:
+        data = resp.json()
+        details = (data.get("error") or {}).get("details") or []
+        for item in details:
+            raw = item.get("retryDelay")
+            if isinstance(raw, str):
+                m = _RETRY_DELAY_RE.match(raw.strip())
+                if m:
+                    return float(m.group(1))
+    except Exception:
+        pass
+    hdr = resp.headers.get("retry-after")
+    if hdr:
+        m = _RETRY_DELAY_RE.match(hdr.strip())
+        if m:
+            return float(m.group(1))
+    return None
 
 
 class LLMClient(Protocol):
@@ -121,10 +154,26 @@ class GeminiRESTClient:
         api_key: str,
         model_name: str,
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        rpm_limit: int = 12,
     ) -> None:
         self.api_key = api_key
         self.model_name = model_name
         self.base_url = base_url.rstrip("/")
+        self.rpm_limit = rpm_limit
+        self._last_request_at: float | None = None
+        self._rate_lock = asyncio.Lock()
+
+    async def _throttle(self) -> None:
+        if self.rpm_limit <= 0:
+            return
+        min_interval = 60.0 / self.rpm_limit
+        async with self._rate_lock:
+            now = time.monotonic()
+            if self._last_request_at is not None:
+                wait = min_interval - (now - self._last_request_at)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            self._last_request_at = time.monotonic()
 
     async def generate(
         self,
@@ -149,6 +198,7 @@ class GeminiRESTClient:
         if tools:
             body["tools"] = [{"function_declarations": tools}]
 
+        await self._throttle()
         start = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -168,10 +218,12 @@ class GeminiRESTClient:
 
         if resp.is_error:
             retryable = resp.status_code == 429 or resp.status_code >= 500
+            retry_after = _parse_retry_after(resp) if retryable else None
             raise LLMError(
                 f"model_http_{resp.status_code}",
                 resp.text[:500],
                 retryable=retryable,
+                retry_after_seconds=retry_after,
             )
 
         return parse_gemini_response(resp.json(), latency_ms)

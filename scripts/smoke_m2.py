@@ -69,6 +69,7 @@ async def main() -> int:
         api_key=settings.gemini_api_key,
         model_name=settings.agent_model,
         base_url=settings.gemini_api_base_url,
+        rpm_limit=settings.agent_rpm_limit,
     )
     mcp = StreamableHTTPMCPExecutor(
         mcp_url=settings.mcp_url,

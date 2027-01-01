@@ -104,7 +104,8 @@ async def test_after_successful_escalate_no_further_calls_and_no_approval_pause(
 
     final = await run_agent_loop(run_id=run.id, worker_id="w1", llm_client=llm, mcp_executor=mcp)
     assert final.status == "escalated"
-    assert [c[0] for c in mcp.calls] == ["escalate_ticket"]
+    # After escalate_ticket, draft_reply is allowed for a holding reply, but issue_refund is blocked!
+    assert [c[0] for c in mcp.calls] == ["escalate_ticket", "draft_reply"]
 
 
 @pytest.mark.asyncio

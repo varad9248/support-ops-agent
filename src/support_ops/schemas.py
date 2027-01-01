@@ -115,10 +115,19 @@ class TicketOut(BaseModel):
     messages: list[TicketMessageOut] = Field(default_factory=list)
 
 
+class TicketSummaryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    ticket_number: str
+    status: str
+    created_at: datetime
+    order_id: uuid.UUID | None
+
+
 class CustomerHistoryOut(BaseModel):
     customer: CustomerOut
     orders: list[OrderOut]
-    tickets: list[TicketOut]
+    tickets: list[TicketSummaryOut]
 
 
 class PolicyOut(BaseModel):
