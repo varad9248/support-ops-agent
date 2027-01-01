@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
@@ -63,13 +64,34 @@ class MCPConnectionError(RuntimeError):
         self.retryable = retryable
 
 
-def _unwrap_transport_error(exc: BaseException) -> BaseException | None:
-    """Recursively unwrap BaseExceptionGroup/ExceptionGroup from anyio TaskGroups."""
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.TransportError)):
-        return exc
+def _classify_http_status(status_code: int) -> tuple[str, bool]:
+    if status_code in (401, 403):
+        return "mcp_auth_error", False
+    if status_code == 429 or status_code >= 500:
+        return f"mcp_http_{status_code}", True
+    return f"mcp_http_{status_code}", False
+
+
+def _unwrap_mcp_error(exc: BaseException) -> tuple[str, str, bool] | None:
+    """Recursively unwrap transport, HTTP status, and MCPError from anyio ExceptionGroups."""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "tool_timeout", f"MCP request timed out: {exc}", True
+    if isinstance(exc, httpx.HTTPStatusError):
+        code, retryable = _classify_http_status(exc.response.status_code)
+        return code, f"MCP HTTP {exc.response.status_code}: {exc}", retryable
+    if isinstance(exc, httpx.TransportError):
+        return "mcp_connection_error", f"MCP transport error: {exc}", True
+    if isinstance(exc, MCPError):
+        msg = str(exc)
+        for status_code in (401, 403):
+            if str(status_code) in msg:
+                return "mcp_auth_error", f"MCP auth error: {msg}", False
+        if any(str(sc) in msg for sc in (500, 502, 503, 504, 429)):
+            return "mcp_http_5xx", f"MCP server error: {msg}", True
+        return "mcp_protocol_error", f"MCP error: {msg}", False
     if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
-            found = _unwrap_transport_error(sub)
+            found = _unwrap_mcp_error(sub)
             if found is not None:
                 return found
     return None
@@ -117,19 +139,17 @@ class StreamableHTTPMCPExecutor:
                             for t in listed.tools
                         ]
         except BaseException as exc:
-            transport_err = _unwrap_transport_error(exc)
-            if transport_err is None:
+            classified = _unwrap_mcp_error(exc)
+            if classified is None:
                 raise
-            code = (
-                "mcp_timeout"
-                if isinstance(transport_err, (TimeoutError, httpx.TimeoutException))
-                else "mcp_connection_error"
-            )
+            code, msg, retryable = classified
+            if code == "tool_timeout":
+                code = "mcp_timeout"
             raise MCPConnectionError(
                 code,
-                f"Failed to list MCP tools: {transport_err}",
-                retryable=True,
-            ) from transport_err
+                f"Failed to list MCP tools: {msg}",
+                retryable=retryable,
+            ) from exc
 
     async def call_tool(
         self,
@@ -156,17 +176,17 @@ class StreamableHTTPMCPExecutor:
                             timeout=timeout_seconds,
                         )
         except BaseException as exc:
-            transport_err = _unwrap_transport_error(exc)
-            if transport_err is None:
+            classified = _unwrap_mcp_error(exc)
+            if classified is None:
                 raise
             latency_ms = int((time.monotonic() - start) * 1000)
-            is_timeout = isinstance(transport_err, (TimeoutError, httpx.TimeoutException))
+            code, msg, retryable = classified
             return (
                 True,
                 {
-                    "error": "tool_timeout" if is_timeout else "mcp_connection_error",
-                    "retryable": True,
-                    "message": f"MCP request failed: {transport_err}",
+                    "error": code,
+                    "retryable": retryable,
+                    "message": msg,
                 },
                 latency_ms,
             )
@@ -236,23 +256,23 @@ def _build_contents(ticket: Ticket, steps: list[AgentStep]) -> list[dict[str, An
             continue
 
         if step.tool_calls and step.phase == "tool_observed":
-            parts = [
-                {
-                    "functionResponse": {
-                        "name": tc.tool_name,
-                        "response": (
-                            tc.result
-                            if tc.result is not None
-                            else {
-                                "error": tc.error_code or "skipped",
-                                "retryable": False,
-                                "status": tc.status,
-                            }
-                        ),
-                    }
+            parts = []
+            for tc in sorted(step.tool_calls, key=lambda c: c.call_index):
+                fr: dict[str, Any] = {
+                    "name": tc.tool_name,
+                    "response": (
+                        tc.result
+                        if tc.result is not None
+                        else {
+                            "error": tc.error_code or "skipped",
+                            "retryable": False,
+                            "status": tc.status,
+                        }
+                    ),
                 }
-                for tc in sorted(step.tool_calls, key=lambda c: c.call_index)
-            ]
+                if tc.tool_call_id is not None:
+                    fr["id"] = tc.tool_call_id
+                parts.append({"functionResponse": fr})
             if parts:
                 contents.append({"role": "user", "parts": parts})
     return contents
@@ -361,11 +381,14 @@ def resume_from_approval(
                         "message": "Human reviewer rejected this action.",
                     }
                 else:
-                    tc.status = "observed"
-                    tc.is_error = False
+                    # Never invent a success result: mark pending execution so the resumed worker
+                    # executes the stored call with its exact stored args and idempotency key.
+                    tc.status = "approved_pending_execution"
+                    tc.is_error = None
                     tc.error_code = None
                     tc.retryable = None
-                    tc.result = result or {"status": "approved_and_executed"}
+                    tc.result = None
+                    has_remaining = True
                 tc.updated_at = now
             elif tc.status == "skipped_for_approval":
                 if decision == "rejected":
@@ -848,6 +871,7 @@ async def _execute_step_tool_calls(
     step_index: int,
     ticket_id: str,
     mcp_executor: MCPToolExecutor,
+    approval_executor: MCPToolExecutor | None,
     schemas_by_name: dict[str, dict[str, Any]],
     tool_timeout_seconds: float,
     max_retries: int,
@@ -889,7 +913,13 @@ async def _execute_step_tool_calls(
         if status == "observed":
             continue
 
-        if req_approval or tool_name in APPROVAL_REQUIRED_TOOLS or status == "awaiting_approval":
+        if status == "approved_pending_execution":
+            if approval_executor is None:
+                raise RuntimeError(
+                    f"Tool call {tool_name!r} is approved_pending_execution but no approval_executor was provided."
+                )
+            active_executor = approval_executor
+        elif req_approval or tool_name in APPROVAL_REQUIRED_TOOLS or status == "awaiting_approval":
             pending = {
                 "tool_name": tool_name,
                 "args": tool_args,
@@ -938,6 +968,8 @@ async def _execute_step_tool_calls(
                     raise LeaseLostError(f"Lost lease while pausing run {run_id} for approval.")
                 db.commit()
             return "needs_approval", pending
+        else:
+            active_executor = mcp_executor
 
         validation_err = _validate_tool_call(tool_name, tool_args, schemas_by_name)
         if validation_err is not None:
@@ -964,7 +996,7 @@ async def _execute_step_tool_calls(
             continue
 
         is_error, payload, latency_ms = await _execute_tool_with_retries(
-            mcp_executor=mcp_executor,
+            mcp_executor=active_executor,
             run_id=run_id,
             worker_id=worker_id,
             tc_id=tc_id,
@@ -982,6 +1014,7 @@ async def _execute_step_tool_calls(
 
         with session_factory() as db:
             assert_lease_owner(db, run_id, worker_id)
+            now = datetime.now(UTC)
             db.execute(
                 update(AgentToolCall)
                 .where(AgentToolCall.id == tc_id)
@@ -992,7 +1025,7 @@ async def _execute_step_tool_calls(
                     retryable=bool(payload.get("retryable", False)) if is_error else None,
                     result=payload,
                     latency_ms=latency_ms,
-                    updated_at=datetime.now(UTC),
+                    updated_at=now,
                 )
             )
             db.execute(
@@ -1000,7 +1033,7 @@ async def _execute_step_tool_calls(
                 .where(AgentStep.id == step_id)
                 .values(
                     tool_latency_ms=AgentStep.tool_latency_ms + latency_ms,
-                    updated_at=datetime.now(UTC),
+                    updated_at=now,
                 )
             )
             db.execute(
@@ -1008,6 +1041,49 @@ async def _execute_step_tool_calls(
                 .where(AgentRun.id == run_id, AgentRun.worker_id == worker_id)
                 .values(total_latency_ms=AgentRun.total_latency_ms + latency_ms)
             )
+
+            # After a successful escalate_ticket, skip remaining calls and finalize immediately.
+            if tool_name == "escalate_ticket" and not is_error:
+                remaining_ids = [snap[0] for snap in call_snapshots[idx_pos + 1 :]]
+                if remaining_ids:
+                    db.execute(
+                        update(AgentToolCall)
+                        .where(AgentToolCall.id.in_(remaining_ids))
+                        .values(
+                            status="skipped_after_escalation",
+                            result={"status": "skipped_after_escalation"},
+                            updated_at=now,
+                        )
+                    )
+                db.execute(
+                    update(AgentStep)
+                    .where(AgentStep.id == step_id)
+                    .values(phase="escalated", updated_at=now)
+                )
+                reason = str(tool_args.get("reason") or "Escalated by agent")
+                res = db.execute(
+                    update(AgentRun)
+                    .where(
+                        AgentRun.id == run_id,
+                        AgentRun.status == "running",
+                        AgentRun.worker_id == worker_id,
+                    )
+                    .values(
+                        status="escalated",
+                        escalation_reason=reason,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        heartbeat_at=now,
+                        finished_at=now,
+                        updated_at=now,
+                    )
+                )
+                if (res.rowcount or 0) != 1:
+                    db.rollback()
+                    raise LeaseLostError(f"Lost lease while escalating run {run_id}.")
+                db.commit()
+                return "escalated", None
+
             db.commit()
 
         if crash_hook is not None:
@@ -1033,6 +1109,7 @@ async def run_agent_loop(
     worker_id: str,
     llm_client: LLMClient,
     mcp_executor: MCPToolExecutor,
+    approval_executor: MCPToolExecutor | None = None,
     crash_hook: Callable[[str, int, int | None], Awaitable[None] | None] | None = None,
 ) -> AgentRun:
     """Execute or resume a leased agent run until it reaches a terminal/paused state."""
@@ -1055,14 +1132,21 @@ async def run_agent_loop(
         # before even needing to contact the MCP server or LLM!
         with session_factory() as db:
             assert_lease_owner(db, run_id, worker_id)
-            esc_done = db.execute(
-                select(AgentToolCall).where(
-                    AgentToolCall.run_id == run_id,
-                    AgentToolCall.tool_name == "escalate_ticket",
-                    AgentToolCall.status == "observed",
-                    AgentToolCall.is_error.is_(False),
+            esc_done = (
+                db.execute(
+                    select(AgentToolCall)
+                    .where(
+                        AgentToolCall.run_id == run_id,
+                        AgentToolCall.tool_name == "escalate_ticket",
+                        AgentToolCall.status == "observed",
+                        AgentToolCall.is_error.is_(False),
+                    )
+                    .order_by(AgentToolCall.created_at.desc())
+                    .limit(1)
                 )
-            ).scalar_one_or_none()
+                .scalars()
+                .first()
+            )
             if esc_done is not None:
                 _finalize_run(
                     db,
@@ -1110,14 +1194,21 @@ async def run_agent_loop(
                     return run
 
                 # Apply a successful escalate_ticket result from ANY step/crash point.
-                esc_done = db.execute(
-                    select(AgentToolCall).where(
-                        AgentToolCall.run_id == run_id,
-                        AgentToolCall.tool_name == "escalate_ticket",
-                        AgentToolCall.status == "observed",
-                        AgentToolCall.is_error.is_(False),
+                esc_done = (
+                    db.execute(
+                        select(AgentToolCall)
+                        .where(
+                            AgentToolCall.run_id == run_id,
+                            AgentToolCall.tool_name == "escalate_ticket",
+                            AgentToolCall.status == "observed",
+                            AgentToolCall.is_error.is_(False),
+                        )
+                        .order_by(AgentToolCall.created_at.desc())
+                        .limit(1)
                     )
-                ).scalar_one_or_none()
+                    .scalars()
+                    .first()
+                )
                 if esc_done is not None:
                     _finalize_run(
                         db,
@@ -1146,13 +1237,14 @@ async def run_agent_loop(
                     step_index=incomplete_step.step_index,
                     ticket_id=ticket_id_str,
                     mcp_executor=mcp_executor,
+                    approval_executor=approval_executor,
                     schemas_by_name=schemas_by_name,
                     tool_timeout_seconds=settings.agent_tool_timeout_seconds,
                     max_retries=settings.agent_max_retries,
                     backoff_base_seconds=settings.agent_backoff_base_seconds,
                     crash_hook=crash_hook,
                 )
-                if outcome == "needs_approval":
+                if outcome in ("needs_approval", "escalated"):
                     with session_factory() as db:
                         return db.get(AgentRun, run_id)
                 continue
