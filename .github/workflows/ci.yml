@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: support_ops
+          POSTGRES_PASSWORD: support_ops
+          POSTGRES_DB: support_ops
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U support_ops -d support_ops"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+psycopg://support_ops:support_ops@localhost:5432/support_ops
+      MAX_REFUND_CAP: "250.00"
+      API_ADMIN_TOKEN: test-admin-token
+      API_MCP_TOKEN: test-mcp-token
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --frozen
+
+      - name: Run Alembic migrations
+        run: uv run alembic upgrade head
+
+      - name: Run deterministic seed
+        run: uv run python scripts/seed.py
+
+      - name: Run pytest
+        run: uv run pytest
