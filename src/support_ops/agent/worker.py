@@ -15,6 +15,8 @@ from support_ops.tracing import init_tracing
 def main() -> None:
     settings = get_settings()
     validate_startup_secrets(settings)
+    if not settings.gemini_api_key or not settings.gemini_api_key.strip():
+        raise RuntimeError("Refusing to start worker: GEMINI_API_KEY is required.")
     init_tracing(service_name="support-ops-worker")
 
     llm = GeminiRESTClient(
