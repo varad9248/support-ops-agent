@@ -276,3 +276,28 @@ async def test_mcp_writes_require_runtime_idempotency_key_header(live_mcp_url: s
     assert is_err1 is False and is_err2 is False
     assert r1["kind"] == "draft_reply"
     assert r1["id"] == r2["id"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_catches_httpx_timeout_and_connection_errors():
+    from support_ops.mcp.server import _api_request
+
+    class _TimeoutTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+
+    class _ConnectErrorTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("simulated connect failure", request=request)
+
+    async with httpx.AsyncClient(transport=_TimeoutTransport()) as hc:
+        res = await _api_request("GET", "/orders/ORD-1001", headers={}, client=hc)
+        assert res.is_error is True
+        assert res.structured_content["error"] == "upstream_timeout"
+        assert res.structured_content["retryable"] is True
+
+    async with httpx.AsyncClient(transport=_ConnectErrorTransport()) as hc:
+        res = await _api_request("GET", "/orders/ORD-1001", headers={}, client=hc)
+        assert res.is_error is True
+        assert res.structured_content["error"] == "upstream_connection_error"
+        assert res.structured_content["retryable"] is True

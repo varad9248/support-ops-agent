@@ -31,6 +31,9 @@ get_sessionmaker.cache_clear()
 
 TRUNCATE_SQL = """
 TRUNCATE TABLE
+    agent_tool_calls,
+    agent_steps,
+    agent_runs,
     idempotency_keys,
     ticket_messages,
     refunds,

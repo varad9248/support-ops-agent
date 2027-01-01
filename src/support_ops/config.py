@@ -30,6 +30,22 @@ class Settings(BaseSettings):
     mcp_host: str = "0.0.0.0"
     mcp_port: int = 8001
 
+    # Milestone 2: custom agent loop settings
+    agent_model: str = "gemini-3.5-flash-lite"
+    gemini_api_key: str = ""
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    agent_max_steps: int = 8
+    agent_model_timeout_seconds: float = 30.0
+    agent_tool_timeout_seconds: float = 15.0
+    agent_max_retries: int = 3
+    agent_backoff_base_seconds: float = 0.5
+    agent_lease_seconds: int = 60
+    agent_heartbeat_seconds: float = 15.0
+    agent_max_claim_attempts: int = 5
+    agent_input_cost_per_million: Decimal = Decimal("0.10")
+    agent_output_cost_per_million: Decimal = Decimal("0.40")
+    mcp_url: str = "http://localhost:8001/mcp"
+
 
 def validate_startup_secrets(settings: Settings) -> None:
     """Refuse to start outside development/test if default or duplicate tokens are configured."""

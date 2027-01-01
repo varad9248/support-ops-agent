@@ -190,11 +190,28 @@ async def _api_request(
     async def _do(c: httpx.AsyncClient) -> httpx.Response:
         return await c.request(method, url, headers=headers, params=params, json=json_body)
 
-    if client is not None:
-        resp = await _do(client)
-    else:
-        async with httpx.AsyncClient(timeout=15.0) as c:
-            resp = await _do(c)
+    try:
+        if client is not None:
+            resp = await _do(client)
+        else:
+            async with httpx.AsyncClient(timeout=15.0) as c:
+                resp = await _do(c)
+    except httpx.TimeoutException as exc:
+        return _error_result(
+            {
+                "error": "upstream_timeout",
+                "retryable": True,
+                "message": f"Upstream API request timed out: {exc}",
+            }
+        )
+    except httpx.NetworkError as exc:
+        return _error_result(
+            {
+                "error": "upstream_connection_error",
+                "retryable": True,
+                "message": f"Upstream API connection error: {exc}",
+            }
+        )
 
     try:
         data = resp.json()
