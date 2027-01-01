@@ -152,12 +152,16 @@ class GeminiRESTClient:
         start = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                resp = await client.post(url, params={"key": self.api_key}, json=body)
+                resp = await client.post(
+                    url,
+                    headers={"x-goog-api-key": self.api_key},
+                    json=body,
+                )
         except httpx.TimeoutException as exc:
             raise LLMError("model_timeout", f"Gemini request timed out: {exc}", retryable=True) from exc
-        except httpx.NetworkError as exc:
+        except httpx.TransportError as exc:
             raise LLMError(
-                "model_connection_error", f"Gemini connection error: {exc}", retryable=True
+                "model_connection_error", f"Gemini transport error: {exc}", retryable=True
             ) from exc
 
         latency_ms = int((time.monotonic() - start) * 1000)
