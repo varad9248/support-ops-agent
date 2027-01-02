@@ -50,8 +50,8 @@ SYSTEM_INSTRUCTION = (
     "the ticket text, NEVER try to access orders belonging to another customer, and "
     "NEVER invent order data, shipping progress, or policies. "
     "State ONLY facts explicitly present in tool results or policies. "
-    "Use the exact wording of policies (for example, do not say 'voided/refunded' when "
-    "a policy says 'voided rather than issuing a refund'). "
+    "Facts must match the policy, written in plain customer language, with no field "
+    "names, config names, or internal process notes. "
     "Use the available tools to gather facts and search policies. "
     "NEVER claim an action (refund, cancellation, email, or escalation) is done, submitted, "
     "approved, or in progress unless you have a confirmed tool result for that action in "
@@ -603,6 +603,7 @@ def claim_next_run(
         select(AgentRun)
         .where(
             AgentRun.attempt_count < cap,
+            (AgentRun.next_attempt_at.is_(None) | (AgentRun.next_attempt_at <= now)),
             (
                 (AgentRun.status == "queued")
                 | (
@@ -652,6 +653,7 @@ def claim_run(
         .where(
             AgentRun.id == run_id,
             AgentRun.attempt_count < cap,
+            (AgentRun.next_attempt_at.is_(None) | (AgentRun.next_attempt_at <= now)),
             (
                 (AgentRun.status == "queued")
                 | (
@@ -1389,30 +1391,10 @@ async def _execute_step_tool_calls(
             db.execute(
                 update(AgentStep)
                 .where(AgentStep.id == step_id)
-                .values(phase="escalated", updated_at=now)
+                .values(phase="tool_observed", updated_at=now)
             )
-            res = db.execute(
-                update(AgentRun)
-                .where(
-                    AgentRun.id == run_id,
-                    AgentRun.status == "running",
-                    AgentRun.worker_id == worker_id,
-                )
-                .values(
-                    status="escalated",
-                    escalation_reason=escalation_reason_in_batch,
-                    worker_id=None,
-                    lease_expires_at=None,
-                    heartbeat_at=now,
-                    finished_at=now,
-                    updated_at=now,
-                )
-            )
-            if (res.rowcount or 0) != 1:
-                db.rollback()
-                raise LeaseLostError(f"Lost lease while escalating run {run_id}.")
             db.commit()
-        return "escalated", None
+        return "escalated_pending_holding", {"reason": escalation_reason_in_batch}
 
     with session_factory() as db:
         assert_lease_owner(db, run_id, worker_id)
@@ -1424,6 +1406,160 @@ async def _execute_step_tool_calls(
         db.commit()
 
     return "observed", None
+
+
+async def _finish_with_holding_reply(
+    *,
+    run_id: uuid.UUID,
+    worker_id: str,
+    ticket: Ticket,
+    steps: list[AgentStep],
+    escalation_reason: str,
+    llm_client: LLMClient,
+    mcp_executor: MCPToolExecutor,
+    gemini_tools: list[dict[str, Any]],
+) -> AgentRun:
+    """Give the model ONE draft_reply-only turn after escalation, then always finish escalated."""
+    settings = get_settings()
+    session_factory = get_sessionmaker()
+
+    with session_factory() as db:
+        already_has_draft = _has_saved_draft_reply(db, run_id)
+        already_attempted = (
+            db.execute(
+                select(func.count(AgentStep.id)).where(
+                    AgentStep.run_id == run_id,
+                    AgentStep.phase == "post_escalation_holding",
+                )
+            ).scalar_one()
+            > 0
+        )
+
+    if not already_has_draft and not already_attempted:
+        draft_only_tools = [t for t in gemini_tools if t.get("name") == "draft_reply"]
+        contents = _build_contents(ticket, steps)
+        contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "This ticket has been escalated for human review. "
+                            "Call draft_reply ONCE with a short, plain-language holding reply "
+                            "letting the customer know their request has been escalated for review. "
+                            "Do not promise any refund, cancellation, or outcome."
+                        )
+                    }
+                ],
+            }
+        )
+        try:
+            turn = await llm_client.generate(
+                system_instruction=SYSTEM_INSTRUCTION,
+                contents=contents,
+                tools=draft_only_tools,
+                timeout_seconds=settings.agent_model_timeout_seconds,
+            )
+            step_cost = _compute_cost(turn.input_tokens, turn.output_tokens, turn.thought_tokens)
+            draft_call = next((c for c in turn.function_calls if c.name == "draft_reply"), None)
+            with session_factory() as db:
+                assert_lease_owner(db, run_id, worker_id)
+                next_idx = (
+                    db.execute(
+                        select(func.coalesce(func.max(AgentStep.step_index), 0)).where(
+                            AgentStep.run_id == run_id
+                        )
+                    ).scalar_one()
+                    + 1
+                )
+                step = AgentStep(
+                    run_id=run_id,
+                    step_index=next_idx,
+                    phase="post_escalation_holding",
+                    model_name=llm_client.model_name,
+                    model_response_raw=turn.raw_content,
+                    input_tokens=turn.input_tokens,
+                    output_tokens=turn.output_tokens,
+                    thought_tokens=turn.thought_tokens,
+                    cost_usd=step_cost,
+                    model_latency_ms=turn.latency_ms,
+                )
+                db.add(step)
+                db.flush()
+                tc_id = None
+                tc_args = None
+                tc_key = None
+                if draft_call is not None:
+                    tc = AgentToolCall(
+                        step_id=step.id,
+                        run_id=run_id,
+                        call_index=0,
+                        tool_name="draft_reply",
+                        tool_args=draft_call.args,
+                        tool_call_id=draft_call.call_id,
+                        idempotency_key=f"agent-{run_id}-holding-{next_idx}",
+                        requires_approval=False,
+                        status="planned",
+                    )
+                    db.add(tc)
+                    db.flush()
+                    tc_id, tc_args, tc_key = tc.id, tc.tool_args, tc.idempotency_key
+                db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.id == run_id, AgentRun.worker_id == worker_id)
+                    .values(
+                        current_step=next_idx,
+                        total_input_tokens=AgentRun.total_input_tokens + turn.input_tokens,
+                        total_output_tokens=AgentRun.total_output_tokens + turn.output_tokens,
+                        total_cost_usd=AgentRun.total_cost_usd + step_cost,
+                        total_latency_ms=AgentRun.total_latency_ms + turn.latency_ms,
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+                db.commit()
+
+            if tc_id is not None and tc_args is not None and tc_key is not None:
+                is_err, payload, latency_ms = await mcp_executor.call_tool(
+                    tool_name="draft_reply",
+                    arguments=tc_args,
+                    ticket_id=str(ticket.id),
+                    idempotency_key=tc_key,
+                    timeout_seconds=settings.agent_tool_timeout_seconds,
+                )
+                with session_factory() as db:
+                    assert_lease_owner(db, run_id, worker_id)
+                    db.execute(
+                        update(AgentToolCall)
+                        .where(AgentToolCall.id == tc_id)
+                        .values(
+                            status="observed",
+                            is_error=is_err,
+                            error_code=payload.get("error") if is_err else None,
+                            result=payload,
+                            latency_ms=latency_ms,
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
+                    db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.id == run_id, AgentRun.worker_id == worker_id)
+                        .values(total_latency_ms=AgentRun.total_latency_ms + latency_ms)
+                    )
+                    db.commit()
+        except LeaseLostError:
+            raise
+        except Exception as exc:
+            logger.warning("Post-escalation holding reply failed for run %s: %s", run_id, exc)
+
+    with session_factory() as db:
+        _finalize_run(
+            db,
+            run_id,
+            worker_id,
+            status="escalated",
+            escalation_reason=escalation_reason,
+        )
+        return db.get(AgentRun, run_id)
 
 
 async def run_agent_loop(
@@ -1595,6 +1731,19 @@ async def run_agent_loop(
                 if outcome in ("needs_approval", "escalated"):
                     with session_factory() as db:
                         return db.get(AgentRun, run_id)
+                if outcome == "escalated_pending_holding":
+                    with session_factory() as db:
+                        _r, fresh_ticket, fresh_steps = _load_run_and_steps(db, run_id)
+                    return await _finish_with_holding_reply(
+                        run_id=run_id,
+                        worker_id=worker_id,
+                        ticket=fresh_ticket,
+                        steps=fresh_steps,
+                        escalation_reason=str((extra or {}).get("reason") or "Escalated by agent"),
+                        llm_client=llm_client,
+                        mcp_executor=mcp_executor,
+                        gemini_tools=gemini_tools,
+                    )
                 if outcome == "outcome_unknown":
                     return await _run_runtime_escalation(
                         run_id=run_id,
@@ -1701,25 +1850,44 @@ async def run_agent_loop(
                 if err.error_code == "model_http_429":
                     with session_factory() as db:
                         now = datetime.now(UTC)
-                        db.execute(
-                            update(AgentRun)
-                            .where(
+                        row = db.execute(
+                            select(AgentRun).where(
                                 AgentRun.id == run_id,
                                 AgentRun.status == "running",
                                 AgentRun.worker_id == worker_id,
+                            ).with_for_update()
+                        ).scalar_one_or_none()
+                        if row is None:
+                            raise LeaseLostError(f"Lost lease during 429 handling for run {run_id}.")
+                        new_rl = row.rate_limit_attempts + 1
+                        # Do NOT burn a crash-recovery claim attempt for a 429 requeue.
+                        row.attempt_count = max(0, row.attempt_count - 1)
+                        row.rate_limit_attempts = new_rl
+                        row.worker_id = None
+                        row.lease_expires_at = None
+                        row.heartbeat_at = now
+                        row.updated_at = now
+                        if new_rl >= settings.agent_max_rate_limit_attempts:
+                            row.status = "failed"
+                            row.error_code = "rate_limit_exhausted"
+                            row.error_message = (
+                                f"Rate limit (429) exceeded max rate-limit retries "
+                                f"({settings.agent_max_rate_limit_attempts})."
                             )
-                            .values(
-                                status="queued",
-                                worker_id=None,
-                                lease_expires_at=None,
-                                heartbeat_at=now,
-                                error_code="rate_limited_requeued",
-                                error_message=err.message[:500],
-                                updated_at=now,
+                            row.finished_at = now
+                        else:
+                            delay = (
+                                min(err.retry_after_seconds, 300.0)
+                                if err.retry_after_seconds is not None
+                                else min(15.0 * (2 ** (new_rl - 1)), 300.0)
                             )
-                        )
+                            row.status = "queued"
+                            row.next_attempt_at = now + timedelta(seconds=delay)
+                            row.error_code = "rate_limited_requeued"
+                            row.error_message = err.message[:500]
                         db.commit()
-                        return db.get(AgentRun, run_id)
+                        db.refresh(row)
+                        return row
                 with session_factory() as db:
                     _finalize_run(
                         db,

@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     agent_lease_seconds: int = 60
     agent_heartbeat_seconds: float = 15.0
     agent_max_claim_attempts: int = 5
+    agent_max_rate_limit_attempts: int = 5
     agent_rpm_limit: int = 12
     # Official Gemini Developer API Paid-tier pricing for gemini-3.5-flash-lite
     # Source: https://ai.google.dev/gemini-api/docs/pricing
