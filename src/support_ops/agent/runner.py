@@ -1418,6 +1418,7 @@ async def _finish_with_holding_reply(
     llm_client: LLMClient,
     mcp_executor: MCPToolExecutor,
     gemini_tools: list[dict[str, Any]],
+    system_instruction: str = SYSTEM_INSTRUCTION,
 ) -> AgentRun:
     """Give the model ONE draft_reply-only turn after escalation, then always finish escalated."""
     settings = get_settings()
@@ -1455,7 +1456,7 @@ async def _finish_with_holding_reply(
         )
         try:
             turn = await llm_client.generate(
-                system_instruction=SYSTEM_INSTRUCTION,
+                system_instruction=system_instruction,
                 contents=contents,
                 tools=draft_only_tools,
                 timeout_seconds=settings.agent_model_timeout_seconds,
@@ -1570,8 +1571,12 @@ async def run_agent_loop(
     mcp_executor: MCPToolExecutor,
     approval_executor: MCPToolExecutor | None = None,
     crash_hook: Callable[[str, int, int | None], Awaitable[None] | None] | None = None,
+    system_instruction: str | None = None,
 ) -> AgentRun:
     """Execute or resume a leased agent run until it reaches a terminal/paused state."""
+    effective_system_instruction = (
+        SYSTEM_INSTRUCTION if system_instruction is None else system_instruction
+    )
     settings = get_settings()
     session_factory = get_sessionmaker()
 
@@ -1743,6 +1748,7 @@ async def run_agent_loop(
                         llm_client=llm_client,
                         mcp_executor=mcp_executor,
                         gemini_tools=gemini_tools,
+                        system_instruction=effective_system_instruction,
                     )
                 if outcome == "outcome_unknown":
                     return await _run_runtime_escalation(
@@ -1808,7 +1814,7 @@ async def run_agent_loop(
                         assert_lease_owner(db, run_id, worker_id)
                     try:
                         turn = await llm_client.generate(
-                            system_instruction=SYSTEM_INSTRUCTION,
+                            system_instruction=effective_system_instruction,
                             contents=contents,
                             tools=gemini_tools,
                             timeout_seconds=settings.agent_model_timeout_seconds,
